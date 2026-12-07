@@ -55,6 +55,7 @@ public:
     /* 本地视频目录子分类(默认目录 builtin=true 不可删除) */
     void setLocalVideoDirs(const std::vector<LocalVideoDir>& dirs);
     void setCurrentLocalDir(const QString& path);
+    void setFavoritesSelected(bool on);
 
 public slots:
     void onNavScroll(int v);
@@ -73,6 +74,7 @@ signals:
     void localDirSelected(const QString& path);
     void localDirAddRequested();
     void localDirRemoveRequested(const QString& path);
+    void favoritesRequested();
 
 protected:
     void paintEvent(QPaintEvent* e);
@@ -91,6 +93,7 @@ private:
         NavHotPlaylists,/* 推荐 → 热门歌单 */
         NavRank,        /* 排行榜 → 暂缓提示 */
         NavMyMusic,     /* 我的视频 → 需登录提示(沿用 key) */
+        NavFavorites,   /* 我的收藏 */
         NavLocalVideo,  /* 本地视频 → 占位提示 */
         NavLocalDir,    /* 本地视频目录子分类(cat=path) */
         NavSiteLive,    /* 站点直播 → 占位提示 */
@@ -149,6 +152,7 @@ private:
     std::vector<LocalVideoDir> m_localDirs;
     QString m_curLocalDir;
     QString m_toolTipText;
+    bool m_favSelected;
 };
 
 #endif // SIDENAV_H

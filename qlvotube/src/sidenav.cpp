@@ -161,6 +161,7 @@ SideNav::SideNav(QWidget* parent)
       m_scrollBar(0), m_scroll(0), m_contentH(0), m_current(-1), m_hover(-1),
       m_videoCatsLoading(false)   /* 按声明顺序置末尾 */
 {
+    m_favSelected = false;
     setMouseTracking(true);
     setMinimumWidth(170);
     setMaximumWidth(280);
@@ -369,6 +370,12 @@ void SideNav::setCurrentNetTvRegion(const QString& region)
     update();
 }
 
+void SideNav::setFavoritesSelected(bool on)
+{
+    m_favSelected = on;
+    update();
+}
+
 void SideNav::relayout()
 {
     m_items.clear();
@@ -384,6 +391,9 @@ void SideNav::relayout()
     it.y = y; it.h = kItemH; y += kItemH;
     m_items.push_back(it);
     it.kind = NavMyMusic; it.id = -3; it.text = m_navMine; it.cat = QString();
+    it.y = y; it.h = kItemH; y += kItemH;
+    m_items.push_back(it);
+    it.kind = NavFavorites; it.id = -6; it.text = qFromUtf8("我的收藏"); it.cat = QString();
     it.y = y; it.h = kItemH; y += kItemH;
     m_items.push_back(it);
     it.kind = NavSiteLive; it.id = -5; it.text = m_navSiteLive; it.cat = QString();
@@ -660,6 +670,8 @@ void SideNav::paintEvent(QPaintEvent*)
             selected = (!m_curNetTvRegion.isEmpty() && m_curNetTvRegion == it.cat);
         else if (it.kind == NavLocalDir)
             selected = (!m_curLocalDir.isEmpty() && m_curLocalDir == it.cat);
+        else if (it.kind == NavFavorites)
+            selected = m_favSelected;
         bool hovered = ((int)i == m_hover);
         if (hovered)
             p.fillRect(r, pal.hoverBg);
@@ -701,6 +713,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         m_current = it.id;
         m_currentCat = QString();
         m_curLocalDir = QString();
+        m_favSelected = false;
         emit playlistSelected(it.id);
         update();
         return;
@@ -709,6 +722,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         m_currentCat = it.cat;
         m_current = -1;
         m_curLocalDir = QString();
+        m_favSelected = false;
         emit categorySelected(it.cat);
         update();
         return;
@@ -718,6 +732,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         m_current = -1;
         m_currentCat = QString();
         m_curLocalDir = QString();
+        m_favSelected = false;
         emit videoCategorySelected(it.cat);
         update();
         return;
@@ -726,6 +741,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         m_currentCat = QString::fromUtf8(kHotViewKey);
         m_current = -1;
         m_curLocalDir = QString();
+        m_favSelected = false;
         update();
         emit categorySelected(QString::fromUtf8(kHotViewKey));
         return;
@@ -738,12 +754,24 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         emit actionTriggered(1);   /* 暂缓：需要登录提示 */
         return;
     }
+    if (it.kind == NavFavorites) {
+        m_favSelected = true;
+        m_current = -1;
+        m_currentCat = QString();
+        m_curVideoCat = QString();
+        m_curLocalDir = QString();
+        m_curNetTvRegion = QString();
+        emit favoritesRequested();
+        update();
+        return;
+    }
     if (it.kind == NavLocalVideo) {
         emit actionTriggered(2);   /* 占位：本地视频 */
         return;
     }
     if (it.kind == NavLocalDir) {
         m_curLocalDir = it.cat;
+        m_favSelected = false;
         m_current = -1;
         m_currentCat = QString();
         m_curVideoCat = QString();
@@ -758,6 +786,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
     }
     if (it.kind == NavNetTvRegion) {
         m_curNetTvRegion = it.cat;
+        m_favSelected = false;
         m_current = -1;
         m_currentCat = QString();
         m_curVideoCat = QString();

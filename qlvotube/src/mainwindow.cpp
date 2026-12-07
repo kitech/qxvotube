@@ -131,6 +131,7 @@ static void scanLocalDirRecursive(const QString& dir, QStringList* out,
 } // namespace
 #include "providers/common/fingerprint.h"
 #include "queue_store.h"
+#include "fav_store.h"
 #include "providers/common/debuglog.h"   /* QXVOTUBE_DEBUG → providers 分级日志 */
 #include "videoui.h"
 #include "videothumbcache.h"
@@ -470,6 +471,8 @@ MainWindow::MainWindow(QWidget* parent)
     , m_gridIsSearch(false)
     , m_videoIdx(-1)
     , m_videoMode(false)
+    , m_localScanGen(0)
+    , m_favMode(false)
     , m_subIdx(-1)
     , m_curPlaylistId(0)
     , m_curTrackIndex(-1)
@@ -668,6 +671,8 @@ void MainWindow::buildCentralWidget()
                      this, SLOT(onLocalDirAddRequested()));
     QObject::connect(sideNav, SIGNAL(localDirRemoveRequested(const QString&)),
                      this, SLOT(onLocalDirRemoveRequested(const QString&)));
+    QObject::connect(sideNav, SIGNAL(favoritesRequested()),
+                     this, SLOT(onFavoritesRequested()));
     QObject::connect(sideNav, SIGNAL(netTvRegionSelected(const QString&)),
                      this, SLOT(onNetTvRegion(const QString&)));
 
@@ -1549,6 +1554,8 @@ void MainWindow::onSiteChanged(const QString& providerId)
     m_netTvRegion = QString();          /* 离开网络电视,回到站点浏览 */
     m_curLocalDir = QString();
     m_localVideoFiles.clear();
+    m_favMode = false;
+    if (sideNav) sideNav->setFavoritesSelected(false);
     sideNav->setCurrentNetTvRegion(QString());
     if (contentView) contentView->setPlayingVideoId(QString());
 
@@ -1757,6 +1764,8 @@ void MainWindow::showVideoError(const QString& where, const QString& serverMsg,
 void MainWindow::onSearchSubmitted(const QString& kw)
 {
     if (!m_curProv) return;
+    m_favMode = false;
+    if (sideNav) sideNav->setFavoritesSelected(false);
     if (getenv("QLVOTUBE_DEBUG") != 0) {
 #if QT_VERSION >= 0x060000
         qDebug() << "search:" << kw << "on" << m_curProv->id();
@@ -1802,6 +1811,8 @@ void MainWindow::onVideoCategorySelected(const QString& key)
     if (!m_curProv) return;
     m_curLocalDir = QString();
     m_localVideoFiles.clear();
+    m_favMode = false;
+    if (sideNav) sideNav->setFavoritesSelected(false);
     if (key == m_gridChip) {
         /* 再点一次“首页推荐” = 换一换(其余分类保持原行为) */
         if (key == qFromUtf8("@rcmd"))
@@ -1834,6 +1845,8 @@ void MainWindow::onNetTvRegion(const QString& region)
     if (m_curProv) { m_curProv->cancel(); m_curProv = 0; }
     m_curLocalDir = QString();
     m_localVideoFiles.clear();
+    m_favMode = false;
+    if (sideNav) sideNav->setFavoritesSelected(false);
     if (contentView) contentView->setPlayingVideoId(QString());
     m_videoTitles.clear();
     m_videoCards.clear();
@@ -1888,7 +1901,7 @@ void MainWindow::onGridLoadMore()
 void MainWindow::onVideoActivated(const QString& id)
 {
     const bool isLocal = id.startsWith(qFromUtf8("local:"));
-    if (!m_curProv && m_netTvRegion.isEmpty() && !isLocal) return;   /* 网络电视/本地视频为内置旁路,无需 provider */
+    if (!m_curProv && m_netTvRegion.isEmpty() && !isLocal && !m_favMode) return;   /* 网络电视/本地视频/收藏为内置旁路,无需当前 provider */
     /* 已在当前播放队列中:复用队列,避免重建后列表跳回顶部/重复 */
     if (m_videoMode) {
         for (int i = 0; i < (int)m_videoIds.size(); ++i)
@@ -1911,6 +1924,9 @@ void MainWindow::enterVideoMode(int index)
 
     m_videoQueue.clear();
     m_videoIds.clear();
+    m_videoProviderIds.clear();
+    std::vector<FavVideo> favsForProv;
+    if (m_favMode) fav_store::load(&favsForProv);
     QStringList seen;
     int qIndex = -1;
     for (int i = 0; i < (int)m_videoCards.size(); ++i) {
@@ -1940,6 +1956,19 @@ void MainWindow::enterVideoMode(int index)
         if (i == index) qIndex = (int)m_videoQueue.size();
         m_videoQueue.push_back(t);
         m_videoIds.push_back(c.id);
+        QString provId;
+        if (m_favMode) {
+            for (size_t fi = 0; fi < favsForProv.size(); ++fi) {
+                if (favsForProv[fi].id == c.id) { provId = favsForProv[fi].provider; break; }
+            }
+            if (provId.isEmpty() && c.id.startsWith(qFromUtf8("local:")))
+                provId = qFromUtf8("local");
+        } else if (c.id.startsWith(qFromUtf8("local:"))) {
+            provId = qFromUtf8("local");
+        } else if (m_curProv) {
+            provId = m_curProv->id();
+        }
+        m_videoProviderIds.push_back(provId);
     }
     m_videoMode = true;
     m_videoIdx = (qIndex >= 0) ? qIndex : 0;
@@ -2028,7 +2057,16 @@ void MainWindow::playVideoAt(int index)
         return;
     }
 
-    if (!m_curProv) return;
+    qxv::VideoProvider* p = m_curProv;
+    if (index >= 0 && index < (int)m_videoProviderIds.size()) {
+        const QString pid = m_videoProviderIds[index];
+        if (!pid.isEmpty() && pid != qFromUtf8("local")) {
+            qxv::VideoProvider* pp = providerById(pid);
+            if (pp) p = pp;
+        }
+    }
+    if (!p) return;
+    m_curProv = p;
     m_videoIdx = index;
     saveQueueSnapshot();
     if (queuePanel) queuePanel->setCurrentTrack(m_videoQueue[index]);
@@ -2057,7 +2095,6 @@ void MainWindow::playVideoAt(int index)
 #endif
     }
     SharedStatusBar::instance()->showMessage(_("content.resolving"), 3000);
-    qxv::VideoProvider* p = m_curProv;
     /* M7:网页地址(右键"在浏览器打开"用) */
     m_curWebUrl = QString();
     for (size_t k = 0; k < m_videoCards.size(); ++k)
@@ -2467,6 +2504,8 @@ void MainWindow::onLocalDirRemoveRequested(const QString& path)
 void MainWindow::onLocalDirSelected(const QString& path)
 {
     m_curLocalDir = path;
+    m_favMode = false;
+    if (sideNav) sideNav->setFavoritesSelected(false);
     m_netTvRegion = QString();
     m_curProv = 0;
     m_gridChip = QString();
@@ -2747,21 +2786,70 @@ static int cxShowPlayerMenu(QWidget* parent, const QPoint& pos)
 void MainWindow::onVideoContextMenu(const QString& id, const QPoint& globalPos)
 {
     QString webUrl;
-    for (size_t i = 0; i < m_videoCards.size(); ++i)
-        if (m_videoCards[i].id == id) { webUrl = m_videoCards[i].webUrl; break; }
+    VideoCard card;
+    bool hasCard = false;
+    for (size_t i = 0; i < m_videoCards.size(); ++i) {
+        if (m_videoCards[i].id == id) {
+            webUrl = m_videoCards[i].webUrl;
+            card = m_videoCards[i];
+            hasCard = true;
+            break;
+        }
+    }
+
+    QString favProvider;
+    if (m_favMode) {
+        std::vector<FavVideo> favs;
+        fav_store::load(&favs);
+        for (size_t i = 0; i < favs.size(); ++i) {
+            if (favs[i].id == id) { favProvider = favs[i].provider; break; }
+        }
+    } else if (id.startsWith(qFromUtf8("local:"))) {
+        favProvider = qFromUtf8("local");
+    } else if (m_curProv) {
+        favProvider = m_curProv->id();
+    }
+    const bool favable = hasCard && !favProvider.isEmpty();
+    const bool isFav = favable && fav_store::contains(favProvider, id);
+
     QStringList items;
+    if (favable)
+        items << (isFav ? qFromUtf8("取消收藏") : qFromUtf8("收藏"));
     items << qFromUtf8("复制网页地址")
           << qFromUtf8("复制直链地址(会过期)")
           << qFromUtf8("显示地址…")
           << qFromUtf8("在浏览器打开")
           << qFromUtf8("查看评论…");
     const int sel = cxShowMenu(this, globalPos, items);
-    if (sel == 0) {
+    int off = 0;
+    if (favable) {
+        if (sel == 0) {
+            if (isFav) {
+                fav_store::remove(favProvider, id);
+                SharedStatusBar::instance()->showMessage(qFromUtf8("已取消收藏"), 2000);
+                if (m_favMode) loadFavorites();
+            } else {
+                FavVideo v;
+                v.provider = favProvider;
+                v.id = card.id;
+                v.title = card.title;
+                v.author = card.author;
+                v.cover = card.cover;
+                v.durationMs = card.durationMs;
+                v.webUrl = card.webUrl;
+                fav_store::addOrUpdate(v); /* 去重 */
+                SharedStatusBar::instance()->showMessage(qFromUtf8("已收藏"), 2000);
+            }
+            return;
+        }
+        off = 1;
+    }
+    if (sel == off + 0) {
         QApplication::clipboard()->setText(webUrl.isEmpty() ? id : webUrl);
         SharedStatusBar::instance()->showMessage(
             webUrl.isEmpty() ? qFromUtf8("该源未提供网页地址,已复制 id")
                              : qFromUtf8("已复制网页地址"), 3000);
-    } else if (sel == 1) {
+    } else if (sel == off + 1) {
         if (m_curUrl.isEmpty() || m_videoInfo.url.isEmpty()) {
             SharedStatusBar::instance()->showMessage(
                 qFromUtf8("请先播放该视频,直链需解析后才有"), 4000);
@@ -2770,16 +2858,16 @@ void MainWindow::onVideoContextMenu(const QString& id, const QPoint& globalPos)
             SharedStatusBar::instance()->showMessage(
                 qFromUtf8("已复制直链(带签名,可能过期)"), 4000);
         }
-    } else if (sel == 2) {
+    } else if (sel == off + 2) {
         ToastWidget::showCenter(this, webUrl.isEmpty() ? id : webUrl,
                                 ToastWidget::Info, 4000);
-    } else if (sel == 3) {
+    } else if (sel == off + 3) {
         if (!webUrl.isEmpty())
             qOpenUrl(webUrl);
         else
             SharedStatusBar::instance()->showMessage(
                 qFromUtf8("该源未提供网页地址"), 3000);
-    } else if (sel == 4) {
+    } else if (sel == off + 4) {
         openComments(id);
     }
 }
@@ -3198,11 +3286,79 @@ void MainWindow::onRefreshBuffered()
                              info.maxBytes, info.bytesPerSec);
 }
 
+void MainWindow::onFavoritesRequested()
+{
+    m_favMode = true;
+    m_curProv = 0;
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
+    m_netTvRegion = QString();
+    m_gridChip = QString();
+    m_chipList.clear();
+    m_gridIsSearch = false;
+    m_gridSearchKw = QString();
+    m_gridPage = 1;
+    m_gridHasMore = false;
+    m_gridLoading = false;
+    ++m_gridGen;
+    if (sideNav) sideNav->setVideoCategoriesLoading(false);
+    if (sideNav) sideNav->clearVideoCategories();
+    if (sideNav) sideNav->setCurrentNetTvRegion(QString());
+    if (sideNav) sideNav->setCurrentLocalDir(QString());
+    if (sideNav) sideNav->setCurrentVideoCategory(QString());
+    if (sideNav) sideNav->setFavoritesSelected(true);
+    m_gridSiteName = qFromUtf8("我的收藏");
+    if (contentView) contentView->showVideoGrid(m_gridSiteName);
+    loadFavorites();
+}
+
+void MainWindow::loadFavorites()
+{
+    std::vector<FavVideo> favs;
+    fav_store::load(&favs);
+    std::vector<VideoCard> cards;
+    cards.reserve(favs.size());
+    for (size_t i = 0; i < favs.size(); ++i) {
+        const FavVideo& f = favs[i];
+        VideoCard c;
+        c.id = f.id;
+        c.title = f.title;
+        c.author = f.author;
+        c.cover = f.cover;
+        c.durationMs = f.durationMs;
+        c.webUrl = f.webUrl;
+        cards.push_back(c);
+    }
+    m_videoCards = cards;
+    if (contentView) {
+        contentView->showVideoGrid(qFromUtf8("我的收藏"));
+        contentView->replaceVideoCards(cards, false);
+        contentView->setVideoGridLoading(false);
+        contentView->setVideoGridError(cards.empty()
+            ? qFromUtf8("暂无收藏视频") : QString());
+    }
+    SharedStatusBar::instance()->showMessage(
+        cards.empty() ? qFromUtf8("暂无收藏视频")
+                      : qFromUtf8("已加载收藏 ") + QString::number((int)cards.size()) + qFromUtf8(" 条"),
+        2000);
+}
+
+qxv::VideoProvider* MainWindow::providerById(const QString& id) const
+{
+    for (int i = 0; i < m_providers.size(); ++i)
+        if (m_providers[i] && m_providers[i]->id() == id) return m_providers[i];
+    return 0;
+}
+
 void MainWindow::onListRefresh()
 {
     if (contentView == 0)
         return;
     if (contentView->isVideoGridMode()) {
+        if (m_favMode) {
+            loadFavorites();
+            return;
+        }
         if (m_curProv == 0 && m_curLocalDir.isEmpty()) return;
         if (m_curProv == 0 && !m_curLocalDir.isEmpty()) {
             m_gridPage = 1;

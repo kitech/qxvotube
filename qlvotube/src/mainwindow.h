@@ -78,6 +78,7 @@ private slots:
     void onLocalDirSelected(const QString& path);
     void onLocalDirAddRequested();
     void onLocalDirRemoveRequested(const QString& path);
+    void onFavoritesRequested();
     /* 视频源(providers):切站点 / 切分类 / 点卡片 / 翻页 */
     void onSiteChanged(const QString& providerId);
     void onVideoCategorySelected(const QString& key);
@@ -257,6 +258,8 @@ private:
     void addDemoWidgets();
     void removeDemoWidgets();
     bool hasDemoWidgets() const;
+    void loadFavorites();
+    qxv::VideoProvider* providerById(const QString& id) const;
 
     FramelessHelper* framelessHelper;
     CustomTitleBar* titleBar;
@@ -306,6 +309,7 @@ private:
     std::vector<VideoCard> m_videoCards;   /* 当前网格全量(播放队列来源) */
     std::vector<CategoryChip> m_chipList;  /* 当前站点分类(搜索时保留可回切) */
     std::vector<QString> m_videoIds;       /* 与 m_videoQueue 平行 */
+    std::vector<QString> m_videoProviderIds; /* 与 m_videoQueue 平行:local/站点id */
     std::vector<Track> m_videoQueue;
     int m_videoIdx;
     bool m_videoMode;                      /* true=播放/上一首/下一首走视频队列 */
@@ -313,7 +317,8 @@ private:
     std::vector<LocalVideoDir> m_localDirs;
     QString m_curLocalDir;
     QStringList m_localVideoFiles;         /* 当前目录递归扫描结果(全量,绝对路径) */
-    int m_localScanGen = 0;
+    int m_localScanGen;
+    bool m_favMode;
     int m_subIdx;            /* 当前字幕轨枚举序(-1=关) */
     std::vector<Playlist> m_library;
     int m_curPlaylistId;
