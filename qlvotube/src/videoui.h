@@ -70,4 +70,21 @@ public:
     int gen;             /* 与 m_gridGen 不符即丢弃(切源串台) */
 };
 
+// 本地目录扫描结果(后台线程 -> GUI)
+const EventType34 LocalVideoScanEventType = toEventType34(QEvent::User + 124);
+class LocalVideoScanEvent : public CustomEventBase {
+public:
+    LocalVideoScanEvent()
+        : CustomEventBase(LocalVideoScanEventType), hasMore(false), page(0),
+          total(0), gen(0) {}
+    QString dir;
+    std::vector<VideoCardData> cards;
+    QStringList allFiles;   /* 全量匹配文件(供翻页切片) */
+    bool hasMore;
+    int page;
+    int total;
+    int gen;
+    QString error;
+};
+
 #endif // VIDEOUI_H

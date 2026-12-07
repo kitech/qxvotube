@@ -17,6 +17,7 @@
  *   - Referer 按封面域名推导(站点图床有防盗链)
  *   - 代理沿用 QXVOTUBE_PROXY(与 providers 同口径)
  *   - 全部状态只在 GUI 线程读写;泵线程只做解码 + postEvent
+ *   - localthumb:<本地视频绝对路径> 走本地 ffmpeg 抽帧(无网络),后台线程执行
  */
 const EventType34 ThumbReadyEventType = toEventType34(QEvent::User + 121);
 

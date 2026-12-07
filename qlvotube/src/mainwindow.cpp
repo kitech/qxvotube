@@ -28,6 +28,107 @@
 #include "providers/common/provider.h"
 #include "providers/common/errortext.h"
 #include "downloader.h"
+#include <qdir.h>
+#include <qfileinfo.h>
+#include <qfiledialog.h>
+#include <thread>
+
+namespace {
+
+static bool isLocalVideoExt(const QString& extLower)
+{
+    static const char* exts[] = {
+        "mp4", "mkv", "webm", "avi", "mov", "flv", "m4v", "ts", "m2ts",
+        "mpeg", "mpg", "wmv", "3gp", "ogv", "rm", "rmvb", 0
+    };
+    for (int i = 0; exts[i]; ++i) {
+        if (extLower == qFromUtf8(exts[i])) return true;
+    }
+    return false;
+}
+
+static QString localVideoExtOf(const QString& path)
+{
+#ifdef QT3_BUILD
+    return QFileInfo(path).extension(false).lower();
+#else
+    return QFileInfo(path).suffix().toLower();
+#endif
+}
+
+static QString qDirAbsPath(const QDir& d)
+{
+#ifdef QT3_BUILD
+    return d.absPath();
+#else
+    return d.absolutePath();
+#endif
+}
+
+static QString normPathSep(QString p)
+{
+    for (int i = 0; i < (int)p.length(); ++i)
+        if (p[i] == QChar('\\')) p[i] = QChar('/');
+    return p;
+}
+
+static QString relDirPath(const QString& base, const QString& absDir)
+{
+    QString b = normPathSep(qDirAbsPath(QDir(base)));
+    QString p = normPathSep(absDir);
+    while (b.length() > 1 && b.endsWith(QChar('/'))) b = b.left(b.length() - 1);
+    while (p.length() > 1 && p.endsWith(QChar('/'))) p = p.left(p.length() - 1);
+    if (p == b) return QString();
+    QString prefix = b + QChar('/');
+#ifdef Q_OS_WIN
+    if (p.lower().startsWith(prefix.lower())) return p.mid(prefix.length());
+#else
+    if (p.startsWith(prefix)) return p.mid(prefix.length());
+#endif
+    return p;
+}
+
+static QString canonicalDirPath(const QString& dir)
+{
+#ifdef QT3_BUILD
+    return QDir(dir).canonicalPath();
+#else
+    return QFileInfo(dir).canonicalFilePath();
+#endif
+}
+
+static void scanLocalDirRecursive(const QString& dir, QStringList* out,
+                                  QMap<QString, int>* seenDirs, int depth)
+{
+    if (!out) return;
+    if (depth > 8 || out->size() >= 5000) return;
+    QDir d(dir);
+    if (!d.exists()) return;
+    QString canon = canonicalDirPath(dir);
+    if (canon.isEmpty()) canon = qDirAbsPath(d);
+    if (seenDirs) {
+        if (seenDirs->contains(canon)) return;
+        seenDirs->insert(canon, 1);
+    }
+
+    const QStringList files = d.entryList(QDir::Files);
+    for (QStringList::ConstIterator it = files.begin(); it != files.end(); ++it) {
+        const QString abs = d.filePath(*it);
+        if (isLocalVideoExt(localVideoExtOf(abs))) {
+            out->append(abs);
+            if (out->size() >= 5000) return;
+        }
+    }
+
+    const QStringList dirs = d.entryList(QDir::Dirs);
+    for (QStringList::ConstIterator it = dirs.begin(); it != dirs.end(); ++it) {
+        if (*it == qFromUtf8(".") || *it == qFromUtf8("..")) continue;
+        scanLocalDirRecursive(d.filePath(*it), out, seenDirs, depth + 1);
+        if (out->size() >= 5000) return;
+    }
+}
+
+} // namespace
 #include "providers/common/fingerprint.h"
 #include "queue_store.h"
 #include "providers/common/debuglog.h"   /* QXVOTUBE_DEBUG → providers 分级日志 */
@@ -561,10 +662,17 @@ void MainWindow::buildCentralWidget()
                      this, SLOT(onUserLoginPlaceholder()));
     QObject::connect(sideNav, SIGNAL(actionTriggered(int)),
                      this, SLOT(onNavAction(int)));
+    QObject::connect(sideNav, SIGNAL(localDirSelected(const QString&)),
+                     this, SLOT(onLocalDirSelected(const QString&)));
+    QObject::connect(sideNav, SIGNAL(localDirAddRequested()),
+                     this, SLOT(onLocalDirAddRequested()));
+    QObject::connect(sideNav, SIGNAL(localDirRemoveRequested(const QString&)),
+                     this, SLOT(onLocalDirRemoveRequested(const QString&)));
     QObject::connect(sideNav, SIGNAL(netTvRegionSelected(const QString&)),
                      this, SLOT(onNetTvRegion(const QString&)));
 
     setupVideoProviders();
+    loadLocalVideoDirs();
 
     /* 播放模式/音量恢复(qlmusic:config.json 持久化) */
     m_dl = new Downloader(this);
@@ -1439,6 +1547,8 @@ void MainWindow::onSiteChanged(const QString& providerId)
 {
     m_curProv = 0;
     m_netTvRegion = QString();          /* 离开网络电视,回到站点浏览 */
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
     sideNav->setCurrentNetTvRegion(QString());
     if (contentView) contentView->setPlayingVideoId(QString());
 
@@ -1549,6 +1659,18 @@ void MainWindow::onSiteChanged(const QString& providerId)
 
 void MainWindow::loadVideoPage(int page)
 {
+    if (m_curProv == 0 && !m_curLocalDir.isEmpty()) {
+        if (m_gridLoading) return;
+        m_gridLoading = true;
+        if (contentView) contentView->setVideoGridLoading(true);
+        if (page <= 1) {
+            scanLocalVideoDirAsync(m_curLocalDir, 1, m_gridGen);
+        } else {
+            /* 翻页不重扫盘:从已扫描全量列表切片 */
+            showLocalVideoPage(page);
+        }
+        return;
+    }
     if (!m_curProv || m_gridLoading) return;
     m_gridLoading = true;
     contentView->setVideoGridLoading(true);
@@ -1678,6 +1800,8 @@ QString MainWindow::videoGridTitle() const
 void MainWindow::onVideoCategorySelected(const QString& key)
 {
     if (!m_curProv) return;
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
     if (key == m_gridChip) {
         /* 再点一次“首页推荐” = 换一换(其余分类保持原行为) */
         if (key == qFromUtf8("@rcmd"))
@@ -1708,6 +1832,8 @@ void MainWindow::onNetTvRegion(const QString& region)
     /* 只清动态分类与网格状态,保留站点下拉 */
     sideNav->clearVideoCategories();
     if (m_curProv) { m_curProv->cancel(); m_curProv = 0; }
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
     if (contentView) contentView->setPlayingVideoId(QString());
     m_videoTitles.clear();
     m_videoCards.clear();
@@ -1754,13 +1880,15 @@ void MainWindow::onNetTvRegion(const QString& region)
 
 void MainWindow::onGridLoadMore()
 {
-    if (!m_curProv || m_gridLoading || !m_gridHasMore) return;
+    if (m_gridLoading || !m_gridHasMore) return;
+    if (!m_curProv && m_curLocalDir.isEmpty()) return;
     loadVideoPage(m_gridPage);
 }
 
 void MainWindow::onVideoActivated(const QString& id)
 {
-    if (!m_curProv && m_netTvRegion.isEmpty()) return;   /* 网络电视为内置旁路,无需 provider */
+    const bool isLocal = id.startsWith(qFromUtf8("local:"));
+    if (!m_curProv && m_netTvRegion.isEmpty() && !isLocal) return;   /* 网络电视/本地视频为内置旁路,无需 provider */
     /* 已在当前播放队列中:复用队列,避免重建后列表跳回顶部/重复 */
     if (m_videoMode) {
         for (int i = 0; i < (int)m_videoIds.size(); ++i)
@@ -1855,6 +1983,24 @@ void MainWindow::playVideoAt(int index)
     m_playSource = SrcVideoQueue;
     m_netRecoverPos = -1;
     const QString id = m_videoIds[index];
+
+    /* 本地视频旁路:直接播放本地路径,不走 provider resolve/不网络请求 */
+    if (id.startsWith(qFromUtf8("local:"))) {
+        m_videoIdx = index;
+        saveQueueSnapshot();
+        if (queuePanel) queuePanel->setCurrentTrack(m_videoQueue[index]);
+        if (queuePanel) queuePanel->setCurrentIndex(index);
+        if (playerBar) playerBar->setTrack(m_videoQueue[index]);
+        if (contentView) contentView->setPlayingVideoId(id);
+        if (videoPane) videoPane->setVideoTitle(m_videoQueue[index].title);
+        m_curWebUrl = id.mid(6);
+        VideoUiEvent* ev = new VideoUiEvent(VideoUiEvent::Status);
+        ev->gen = m_gridGen;
+        ev->text = id.mid(6); /* 本地绝对路径 */
+        ev->chipKey = id;
+        QApplication::postEvent(this, ev);
+        return;
+    }
 
     /* 网络电视旁路:跳过 provider resolve,直接把 m3u8 直链交播放器。
      * proxy 用 qxv::effectiveProxy(m_proxyCfg, mustProxy, "tvlist"),
@@ -2218,13 +2364,188 @@ void MainWindow::onNavAction(int action)
         return;
     }
     if (action == 2) {
-        SharedStatusBar::instance()->showMessage(_("nav.local_video_coming"), 3000);
+        loadLocalVideoDirs();
+        if (!m_localDirs.empty())
+            onLocalDirSelected(m_localDirs[0].path);
         return;
     }
     if (action == 3) {
         SharedStatusBar::instance()->showMessage(_("nav.site_live_coming"), 3000);
         return;
     }
+}
+
+void MainWindow::loadLocalVideoDirs()
+{
+    m_localDirs.clear();
+    m_localDirs.push_back(LocalVideoDir(Downloader::defaultDownloadDir(), true));
+#ifdef QT3_BUILD
+    const QString home = QDir::homeDirPath();
+#else
+    const QString home = QDir::homePath();
+#endif
+    m_localDirs.push_back(LocalVideoDir(home + qFromUtf8("/Videos"), true));
+
+    const QString raw = Config::value("local_video.dirs");
+#ifdef QT3_BUILD
+    const QStringList parts = QStringList::split(QChar('\n'), raw);
+#else
+    const QStringList parts = raw.split(QChar('\n'));
+#endif
+    for (QStringList::ConstIterator it = parts.begin(); it != parts.end(); ++it) {
+#ifdef QT3_BUILD
+        const QString p = (*it).stripWhiteSpace();
+#else
+        const QString p = (*it).trimmed();
+#endif
+        if (p.isEmpty()) continue;
+        bool dup = false;
+        for (size_t i = 0; i < m_localDirs.size(); ++i) {
+            if (m_localDirs[i].path == p) { dup = true; break; }
+        }
+        if (!dup) m_localDirs.push_back(LocalVideoDir(p, false));
+    }
+    if (sideNav) sideNav->setLocalVideoDirs(m_localDirs);
+}
+
+void MainWindow::saveLocalVideoDirs()
+{
+    QStringList out;
+    for (size_t i = 0; i < m_localDirs.size(); ++i) {
+        if (!m_localDirs[i].builtin) out.append(m_localDirs[i].path);
+    }
+#ifdef QT3_BUILD
+    Config::setValue("local_video.dirs", out.join(QString(QChar('\n'))));
+#else
+    Config::setValue("local_video.dirs", out.join(QChar('\n')));
+#endif
+}
+
+void MainWindow::onLocalDirAddRequested()
+{
+#ifdef QT3_BUILD
+    QString dir = QFileDialog::getExistingDirectory(QString(), this, 0,
+                    qFromUtf8("添加本地视频目录"));
+#else
+    QString dir = QFileDialog::getExistingDirectory(this,
+                    qFromUtf8("添加本地视频目录"));
+#endif
+    if (dir.isEmpty()) return;
+    for (size_t i = 0; i < m_localDirs.size(); ++i) {
+        if (m_localDirs[i].path == dir) return;
+    }
+    m_localDirs.push_back(LocalVideoDir(dir, false));
+    saveLocalVideoDirs();
+    if (sideNav) sideNav->setLocalVideoDirs(m_localDirs);
+}
+
+void MainWindow::onLocalDirRemoveRequested(const QString& path)
+{
+    for (size_t i = 0; i < m_localDirs.size(); ++i) {
+        if (m_localDirs[i].path != path) continue;
+        if (m_localDirs[i].builtin) {
+            SharedStatusBar::instance()->showMessage(qFromUtf8("默认目录不能删除"), 3000);
+            return;
+        }
+        m_localDirs.erase(m_localDirs.begin() + i);
+        saveLocalVideoDirs();
+        if (sideNav) sideNav->setLocalVideoDirs(m_localDirs);
+        if (m_curLocalDir == path) {
+            m_curLocalDir = QString();
+            m_localVideoFiles.clear();
+            if (contentView) {
+                contentView->showVideoGrid(qFromUtf8("本地视频"));
+                contentView->replaceVideoCards(std::vector<VideoCard>(), false);
+                contentView->setVideoGridLoading(false);
+                contentView->setVideoGridError(qFromUtf8("请选择本地目录"));
+            }
+        }
+        return;
+    }
+}
+
+void MainWindow::onLocalDirSelected(const QString& path)
+{
+    m_curLocalDir = path;
+    m_netTvRegion = QString();
+    m_curProv = 0;
+    m_gridChip = QString();
+    m_chipList.clear();
+    m_gridIsSearch = false;
+    m_gridSearchKw = QString();
+    m_gridPage = 1;
+    m_gridHasMore = false;
+    m_gridLoading = false;
+    ++m_gridGen;
+    ++m_localScanGen;
+    m_localVideoFiles.clear();
+    if (sideNav) sideNav->setCurrentLocalDir(path);
+    QFileInfo fi(path);
+    m_gridSiteName = fi.fileName().isEmpty() ? path : fi.fileName();
+    if (contentView) {
+        contentView->showVideoGrid(m_gridSiteName);
+        contentView->replaceVideoCards(std::vector<VideoCard>(), false);
+        contentView->setVideoGridLoading(true);
+    }
+    scanLocalVideoDirAsync(path, 1, m_gridGen);
+}
+
+void MainWindow::scanLocalVideoDirAsync(const QString& path, int page, int gen)
+{
+    /* 扫描在后台线程执行,不阻塞 UI;结果 postEvent 回 GUI */
+    MainWindow* self = this;
+    std::thread([self, path, page, gen]() {
+        QStringList files;
+        QMap<QString, int> seenDirs;
+        scanLocalDirRecursive(path, &files, &seenDirs, 0);
+        files.sort();
+
+        LocalVideoScanEvent* ev = new LocalVideoScanEvent();
+        ev->dir = path;
+        ev->page = page;
+        ev->gen = gen;
+        ev->total = files.size();
+        ev->allFiles = files;
+
+        const int pageSize = 40;
+        const int begin = (page - 1) * pageSize;
+        for (int i = begin; i < files.size() && i < begin + pageSize; ++i) {
+            QFileInfo fi(files[i]);
+            VideoCardData c;
+            c.id = qFromUtf8("local:") + files[i];
+            c.title = fi.fileName();
+            c.cover = qFromUtf8("localthumb:") + files[i]; /* 本地抽帧,无网络 */
+            c.author = relDirPath(path, qDirAbsPath(fi.dir()));
+            c.webUrl = files[i];
+            ev->cards.push_back(c);
+        }
+        ev->hasMore = (begin + pageSize < files.size());
+        QApplication::postEvent(self, ev);
+    }).detach();
+}
+
+void MainWindow::showLocalVideoPage(int page)
+{
+    LocalVideoScanEvent* ev = new LocalVideoScanEvent();
+    ev->dir = m_curLocalDir;
+    ev->page = page;
+    ev->gen = m_gridGen;
+    ev->allFiles = m_localVideoFiles;
+    ev->total = m_localVideoFiles.size();
+    const int pageSize = 40;
+    const int begin = (page - 1) * pageSize;
+    for (int i = begin; i < m_localVideoFiles.size() && i < begin + pageSize; ++i) {
+        QFileInfo fi(m_localVideoFiles[i]);
+        VideoCardData c;
+        c.id = qFromUtf8("local:") + m_localVideoFiles[i];
+        c.title = fi.fileName();
+        c.cover = qFromUtf8("localthumb:") + m_localVideoFiles[i];
+        c.author = relDirPath(m_curLocalDir, qDirAbsPath(fi.dir()));
+        c.webUrl = m_localVideoFiles[i];
+        ev->cards.push_back(c);
+    }
+    ev->hasMore = (begin + pageSize < m_localVideoFiles.size());
+    QApplication::postEvent(this, ev);
 }
 
 void MainWindow::onPlayPause()
@@ -2882,7 +3203,15 @@ void MainWindow::onListRefresh()
     if (contentView == 0)
         return;
     if (contentView->isVideoGridMode()) {
-        if (m_curProv == 0) return;
+        if (m_curProv == 0 && m_curLocalDir.isEmpty()) return;
+        if (m_curProv == 0 && !m_curLocalDir.isEmpty()) {
+            m_gridPage = 1;
+            m_gridLoading = false;
+            ++m_gridGen;
+            contentView->setVideoGridLoading(true);
+            scanLocalVideoDirAsync(m_curLocalDir, 1, m_gridGen);
+            return;
+        }
         m_curProv->cancel();
         m_gridPage = 1;
         m_gridLoading = false;
@@ -3383,6 +3712,51 @@ void MainWindow::dropEvent(QDropEvent* e)
 
 void MainWindow::customEvent(CustomEventBase* event)
 {
+    if (event->type() == LocalVideoScanEventType) {
+        LocalVideoScanEvent* e = static_cast<LocalVideoScanEvent*>(event);
+        if (e->gen != m_gridGen) return;
+        m_localVideoFiles = e->allFiles;
+        std::vector<VideoCard> cards;
+        for (size_t i = 0; i < e->cards.size(); ++i) {
+            const VideoCardData& vd = e->cards[i];
+            VideoCard c;
+            c.id = vd.id;
+            c.title = vd.title;
+            c.author = vd.author;
+            c.cover = vd.cover;
+            c.durationMs = vd.durationMs;
+            c.playCount = vd.playCount;
+            c.webUrl = vd.webUrl;
+            cards.push_back(c);
+        }
+        if (e->page <= 1) {
+            m_videoCards = cards;
+            m_videoIds.clear();
+            m_videoTitles.clear();
+            for (size_t i = 0; i < cards.size(); ++i) {
+                m_videoIds.push_back(cards[i].id);
+                m_videoTitles[cards[i].id] = cards[i].title;
+            }
+            if (contentView) contentView->replaceVideoCards(cards, e->hasMore);
+        } else {
+            for (size_t i = 0; i < cards.size(); ++i) {
+                m_videoCards.push_back(cards[i]);
+                m_videoIds.push_back(cards[i].id);
+                m_videoTitles[cards[i].id] = cards[i].title;
+            }
+            if (contentView) contentView->appendVideoCards(cards, e->hasMore);
+        }
+        if (contentView) {
+            contentView->setVideoGridLoading(false);
+            contentView->setVideoGridPage(e->page);
+        }
+        m_gridHasMore = e->hasMore;
+        m_gridPage = e->page + 1;
+        m_gridLoading = false;
+        if (e->total == 0 && contentView)
+            contentView->setVideoGridError(qFromUtf8("该目录没有匹配的视频文件"));
+        return;
+    }
     if (event->type() == SubtitleUiEventType) {
         SubtitleUiEvent* e = static_cast<SubtitleUiEvent*>(event);
         if (e->id != m_subtitleId) return;   /* 切视频后旧回调,丢弃 */
@@ -3596,8 +3970,11 @@ void MainWindow::customEvent(CustomEventBase* event)
                 no.userAgent = e->userAgent;
                 no.proxy = e->proxy;
                 /* 网络电视频道:proxy 已由 effectiveProxy 决定(mustProxy=false 恒直连),
-                 * 不再用 env 兜底,否则国内频道会被误注入代理 IP。 */
-                if (no.proxy.isEmpty() && !e->chipKey.startsWith(qFromUtf8("livetv:")))
+                 * 不再用 env 兜底,否则国内频道会被误注入代理 IP。
+                 * 本地文件同理:不走代理/不网络请求。 */
+                if (no.proxy.isEmpty()
+                    && !e->chipKey.startsWith(qFromUtf8("livetv:"))
+                    && !e->chipKey.startsWith(qFromUtf8("local:")))
                     no.proxy = qenv("QXVOTUBE_PROXY");
                 m_player->setNetOptions(no);
                 if (getenv("QLVOTUBE_DEBUG") != 0) {

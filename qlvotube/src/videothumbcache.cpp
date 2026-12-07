@@ -7,6 +7,10 @@
 #include <qapplication.h>
 #include <qmap.h>
 #include <qstringlist.h>
+#include <qfileinfo.h>
+#include <qdir.h>
+#include <qfile.h>
+#include <qdatetime.h>
 #if QT_VERSION >= 0x040000
 #include <QDebug>
 #endif
@@ -15,6 +19,15 @@
 #include <cstring>
 #if QT_VERSION >= 0x040000
 #include <QImageReader>
+#endif
+#include <thread>
+#include <mutex>
+#include <deque>
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <signal.h>
 #endif
 
 /* stb_image：Qt 缺 imageformats 插件时的外部解码兜底。
@@ -31,6 +44,15 @@ int g_failed = 0;
 const int kMaxThumbs = 300;
 /* 图片磁盘缓存上限(GUI 线程刷新,泵线程只读) */
 std::atomic<long long> g_imageLimit(500LL * 1024 * 1024);
+
+struct ThumbCtx {
+    QString url;
+    QWidget* target;
+};
+
+static std::mutex g_localMu;
+static std::deque<ThumbCtx*> g_localQ;
+static bool g_localRunning = false;
 
 void thumbLog(const QString& s)
 {
@@ -122,10 +144,181 @@ QString proxyFromEnv()
     return qFromUtf8("http://") + s;
 }
 
-struct ThumbCtx {
-    QString url;
-    QWidget* target;
-};
+static QString localThumbPrefix() { return qFromUtf8("localthumb:"); }
+static bool isLocalThumb(const QString& url) { return url.startsWith(localThumbPrefix()); }
+static QString localThumbPath(const QString& url) { return url.mid(localThumbPrefix().length()); }
+
+static QString vthumbDir()
+{
+#ifdef QT3_BUILD
+    const QString home = QDir::homeDirPath();
+#else
+    const QString home = QDir::homePath();
+#endif
+    return QDir(QDir(home).filePath(qFromUtf8(".cache/qlvotube"))).filePath(qFromUtf8("vthumbs"));
+}
+
+static QString vthumbKey(const QString& path)
+{
+    QFileInfo fi(path);
+#if QT_VERSION >= 0x060000
+    const double mt = (double)fi.lastModified().toSecsSinceEpoch();
+#else
+    const double mt = (double)fi.lastModified().toTime_t();
+#endif
+    QString ks = path;
+    ks += QChar('|');
+    ks += QString::number((double)fi.size());
+    ks += QChar('|');
+    ks += QString::number(mt);
+    QByteArray s = qToUtf8(ks);
+    quint64 h = 14695981039346656037ULL;
+    for (int i = 0; i < s.size(); ++i) {
+        h ^= (unsigned char)s.at((uint)i);
+        h *= 1099511628211ULL;
+    }
+    return QString::number((unsigned long long)h, 16);
+}
+
+static void ensureDir(const QString& path)
+{
+#ifdef QT3_BUILD
+    QString p = QDir::cleanDirPath(path);
+    if (p.isEmpty()) return;
+    QString cur;
+    for (int i = 0; i < (int)p.length(); ++i) {
+        const QChar c = p[i];
+        cur += c;
+        const bool sep = (c == QChar('/') || c == QChar('\\'));
+        const bool last = (i == (int)p.length() - 1);
+        if (!sep && !last) continue;
+        if (cur.isEmpty()) continue;
+        // Windows 盘符 "C:" 不单独 mkdir
+        if (cur.length() == 2 && cur[1] == QChar(':')) continue;
+        QDir d(cur);
+        if (!d.exists()) d.mkdir(cur);
+    }
+#else
+    QDir().mkpath(path);
+#endif
+}
+
+static void localThumbSleepMs(int ms)
+{
+#ifdef Q_OS_UNIX
+    usleep((useconds_t)(ms * 1000));
+#else
+    (void)ms;
+#endif
+}
+
+static QImage decodeImageBytes(const uchar* p, int n, const char** usedOut);
+
+static bool runFfmpegThumb(const QString& inPath, const QString& outPath, int ssSec)
+{
+    ensureDir(vthumbDir());
+#ifdef Q_OS_UNIX
+    const QByteArray in = QFile::encodeName(inPath);
+    const QByteArray out = QFile::encodeName(outPath);
+    const QByteArray ss = qToUtf8(QString::number(ssSec));
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        const char* argv[] = {
+            "ffmpeg",
+            "-nostdin", "-y",
+            "-loglevel", "error",
+            "-ss", ss.data(),
+            "-i", in.data(),
+            "-an",
+            "-frames:v", "1",
+            "-vf", "scale=320:-2",
+            out.data(),
+            0
+        };
+        execvp("ffmpeg", (char* const*)argv);
+        _exit(127);
+    }
+    int status = 0;
+    int waited = 0;
+    while (waited < 15000) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0 && QFile::exists(outPath);
+        }
+        if (r < 0) return false;
+        localThumbSleepMs(20);
+        waited += 20;
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    return false;
+#else
+    (void)inPath;
+    (void)outPath;
+    (void)ssSec;
+    return false;
+#endif
+}
+
+static void processLocalThumbQueue()
+{
+    for (;;) {
+        ThumbCtx* ctx = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_localMu);
+            if (g_localQ.empty()) {
+                g_localRunning = false;
+                return;
+            }
+            ctx = g_localQ.front();
+            g_localQ.pop_front();
+        }
+        QImage img;
+        const QString video = localThumbPath(ctx->url);
+        const QString key = vthumbKey(video);
+        const QString out = vthumbDir() + QChar('/') + key + qFromUtf8(".jpg");
+        QByteArray raw = filecache::readFile(vthumbDir(), key + qFromUtf8(".jpg"));
+        if (!raw.isEmpty()) {
+            const char* used = "-";
+            img = decodeImageBytes(reinterpret_cast<const uchar*>(raw.data()),
+                                   raw.size(), &used);
+        }
+        if (img.isNull()) {
+            bool ok = runFfmpegThumb(video, out, 1);
+            if (!ok) ok = runFfmpegThumb(video, out, 0);
+            if (ok) {
+                QFile f(out);
+#ifdef QT3_BUILD
+                if (f.open(IO_ReadOnly)) {
+#else
+                if (f.open(QIODevice::ReadOnly)) {
+#endif
+                    raw = f.readAll();
+                    f.close();
+                }
+                if (!raw.isEmpty()) {
+                    const char* used = "-";
+                    img = decodeImageBytes(reinterpret_cast<const uchar*>(raw.data()),
+                                           raw.size(), &used);
+                }
+            }
+        }
+        if (ctx->target) {
+            QApplication::postEvent(ctx->target, new ThumbReadyEvent(ctx->url, img));
+        }
+        delete ctx;
+    }
+}
+
+static void enqueueLocalThumb(ThumbCtx* ctx)
+{
+    std::lock_guard<std::mutex> lk(g_localMu);
+    g_localQ.push_back(ctx);
+    if (g_localRunning) return;
+    g_localRunning = true;
+    std::thread([]() { processLocalThumbQueue(); }).detach();
+}
 
 /* 从内存字节解码(原 onThumbDone 内联逻辑抽出,供磁盘命中复用) */
 QImage decodeImageBytes(const uchar* p, int n, const char** usedOut)
@@ -222,6 +415,19 @@ long long imageLimitBytes() { return g_imageLimit.load(); }
 
 void request(const QString& urlRaw, QWidget* target)
 {
+    if (isLocalThumb(urlRaw)) {
+        if (urlRaw.isEmpty() || !target) return;
+        logImageCaps();
+        if (cache().contains(urlRaw) || state().contains(urlRaw)) return;
+        /* 本地封面:只读本地缓存/ffmpeg 抽帧,不发任何网络请求 */
+        state()[urlRaw] = 1;
+        ++g_requested;
+        ThumbCtx* ctx = new ThumbCtx;
+        ctx->url = urlRaw;
+        ctx->target = target;
+        enqueueLocalThumb(ctx);
+        return;
+    }
     const QString url = normUrl(urlRaw);
     if (url.isEmpty() || !target) return;
     logImageCaps();

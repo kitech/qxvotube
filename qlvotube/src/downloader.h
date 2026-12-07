@@ -21,6 +21,7 @@ public:
     ~Downloader();
 
     bool busy() const { return m_proc != 0; }
+    static QString defaultDownloadDir();
     // url=媒体直链;durationMs=已知时长(0=未知);outDir 默认 ~/Downloads/qlvotube
     /* referer/ua/proxy:媒体防盗链必需(bilibili 需 Referer+UA;YouTube 需代理) */
     bool start(const QString& url, const QString& title, long durationMs,

@@ -14,6 +14,95 @@
 #endif
 #include <qcombobox.h>
 #include <qlabel.h>
+#include <qfileinfo.h>
+#include <qdir.h>
+#include <qtooltip.h>
+#ifdef QT3_BUILD
+#include <qpopupmenu.h>
+#else
+#include <QMenu>
+#endif
+
+namespace {
+static QString elideMiddleText(const QFontMetrics& fm, const QString& text, int w)
+{
+    if (w <= 0) return QString();
+#ifdef QT3_BUILD
+    if (fm.width(text) <= w) return text;
+    QString ell = qFromUtf8("...");
+    int tw = fm.width(ell);
+    if (w <= tw) return ell;
+    int left = 0;
+    int right = (int)text.length();
+    QString out = text;
+    while ((int)out.length() > 1 && fm.width(out) + tw > w) {
+        if (left < (int)text.length() - right) {
+            left++;
+        } else {
+            right--;
+        }
+        if (right <= left) break;
+        out = text.left(left) + text.mid(right);
+    }
+    return text.left(left) + ell + text.mid(right);
+#else
+    return fm.elidedText(text, Qt::ElideMiddle, w);
+#endif
+}
+
+static QString elideRightText(const QFontMetrics& fm, const QString& text, int w)
+{
+    if (w <= 0) return QString();
+#ifdef QT3_BUILD
+    if (fm.width(text) <= w) return text;
+    QString ell = qFromUtf8("...");
+    int tw = fm.width(ell);
+    if (w <= tw) return ell;
+    QString out = text;
+    while (!out.isEmpty() && fm.width(out) + tw > w)
+        out = out.left(out.length() - 1);
+    return out + ell;
+#else
+    return fm.elidedText(text, Qt::ElideRight, w);
+#endif
+}
+
+static QString elideLeftText(const QFontMetrics& fm, const QString& text, int w)
+{
+    if (w <= 0) return QString();
+#ifdef QT3_BUILD
+    if (fm.width(text) <= w) return text;
+    QString ell = qFromUtf8("...");
+    int tw = fm.width(ell);
+    if (w <= tw) return ell;
+    int left = 0;
+    while (left < (int)text.length() && fm.width(text.mid(left)) + tw > w)
+        left++;
+    return ell + text.mid(left);
+#else
+    return fm.elidedText(text, Qt::ElideLeft, w);
+#endif
+}
+
+static QString smartLocalDirLabel(const QString& path)
+{
+    QString p = path;
+#ifdef QT3_BUILD
+    const QString home = QDir::homeDirPath();
+#else
+    const QString home = QDir::homePath();
+#endif
+    if (!home.isEmpty()) {
+        QString hp = home;
+        if (p == hp) return qFromUtf8("~");
+        QString prefix = hp;
+        if (!prefix.endsWith(QChar('/'))) prefix += QChar('/');
+        if (p.startsWith(prefix))
+            return qFromUtf8("~") + p.mid(hp.length());
+    }
+    return p;
+}
+}
 
 #include <cstdio>
 #include <cstdlib>
@@ -297,12 +386,27 @@ void SideNav::relayout()
     it.kind = NavMyMusic; it.id = -3; it.text = m_navMine; it.cat = QString();
     it.y = y; it.h = kItemH; y += kItemH;
     m_items.push_back(it);
-    it.kind = NavLocalVideo; it.id = -4; it.text = m_navLocalVideo; it.cat = QString();
-    it.y = y; it.h = kItemH; y += kItemH;
-    m_items.push_back(it);
     it.kind = NavSiteLive; it.id = -5; it.text = m_navSiteLive; it.cat = QString();
     it.y = y; it.h = kItemH; y += kItemH;
     m_items.push_back(it);
+
+    /* 本地视频目录分组 */
+    y += 8;
+    it.kind = NavHeader; it.id = 0; it.text = m_navLocalVideo; it.cat = qFromUtf8("__local__");
+    it.count = (int)m_localDirs.size();
+    it.y = y; it.h = kGroupH; y += kGroupH;
+    m_items.push_back(it);
+    for (size_t i = 0; i < m_localDirs.size(); ++i) {
+        const LocalVideoDir& d = m_localDirs[i];
+        QString name = smartLocalDirLabel(d.path);
+        if (name.isEmpty()) name = d.path;
+        it.kind = NavLocalDir; it.id = (int)i;
+        it.text = name;
+        it.cat = d.path;
+        it.count = -1;
+        it.y = y; it.h = kItemH; y += kItemH;
+        m_items.push_back(it);
+    }
 
     /* 网络电视地区子项(分组标题 + 四类地区) */
     {
@@ -554,6 +658,8 @@ void SideNav::paintEvent(QPaintEvent*)
             selected = (m_curVideoCat == it.cat);
         else if (it.kind == NavNetTvRegion)
             selected = (!m_curNetTvRegion.isEmpty() && m_curNetTvRegion == it.cat);
+        else if (it.kind == NavLocalDir)
+            selected = (!m_curLocalDir.isEmpty() && m_curLocalDir == it.cat);
         bool hovered = ((int)i == m_hover);
         if (hovered)
             p.fillRect(r, pal.hoverBg);
@@ -564,9 +670,15 @@ void SideNav::paintEvent(QPaintEvent*)
         p.setFont(selected ? bold : normal);
         p.setPen(selected ? pal.accent : pal.textPrimary);
         const bool showCount = (it.count >= 0);
-        p.drawText(QRect(20, r.y(), width() - 28 - (showCount ? 36 : 0),
-                         r.height()),
-                   Qt::AlignVCenter | Qt::AlignLeft, it.text);
+        const bool isLocalDir = (it.kind == NavLocalDir);
+        const int left = isLocalDir ? 16 : 20;
+        const int rightPad = isLocalDir ? 10 : 8;
+        const int textW = width() - left - rightPad - (showCount ? 36 : 0);
+        QString shown = it.text;
+        if (isLocalDir)
+            shown = elideLeftText(p.fontMetrics(), it.text, textW);
+        p.drawText(QRect(left, r.y(), textW, r.height()),
+                   Qt::AlignVCenter | Qt::AlignLeft, shown);
         if (showCount) {
             p.setFont(small);
             p.setPen(pal.textMuted);
@@ -579,6 +691,7 @@ void SideNav::paintEvent(QPaintEvent*)
 
 void SideNav::mousePressEvent(QMouseEvent* e)
 {
+    if (e->button() == Qt::RightButton) return;
     int idx = itemAt(e->pos());
     if (idx < 0) return;
     const NavItem& it = m_items[idx];
@@ -587,6 +700,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
     if (it.kind == NavPlaylist) {
         m_current = it.id;
         m_currentCat = QString();
+        m_curLocalDir = QString();
         emit playlistSelected(it.id);
         update();
         return;
@@ -594,6 +708,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
     if (it.kind == NavCategory) {
         m_currentCat = it.cat;
         m_current = -1;
+        m_curLocalDir = QString();
         emit categorySelected(it.cat);
         update();
         return;
@@ -602,6 +717,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         m_curVideoCat = it.cat;
         m_current = -1;
         m_currentCat = QString();
+        m_curLocalDir = QString();
         emit videoCategorySelected(it.cat);
         update();
         return;
@@ -609,6 +725,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
     if (it.kind == NavHotPlaylists) {
         m_currentCat = QString::fromUtf8(kHotViewKey);
         m_current = -1;
+        m_curLocalDir = QString();
         update();
         emit categorySelected(QString::fromUtf8(kHotViewKey));
         return;
@@ -625,6 +742,16 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         emit actionTriggered(2);   /* 占位：本地视频 */
         return;
     }
+    if (it.kind == NavLocalDir) {
+        m_curLocalDir = it.cat;
+        m_current = -1;
+        m_currentCat = QString();
+        m_curVideoCat = QString();
+        m_curNetTvRegion = QString();
+        emit localDirSelected(it.cat);
+        update();
+        return;
+    }
     if (it.kind == NavSiteLive) {
         emit actionTriggered(3);   /* 占位：站点直播 */
         return;
@@ -634,6 +761,7 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         m_current = -1;
         m_currentCat = QString();
         m_curVideoCat = QString();
+        m_curLocalDir = QString();
         emit netTvRegionSelected(it.cat);
         update();
         return;
@@ -647,6 +775,17 @@ void SideNav::mouseMoveEvent(QMouseEvent* e)
         m_hover = idx;
         update();
     }
+    QString tip;
+    if (idx >= 0 && idx < (int)m_items.size() && m_items[idx].kind == NavLocalDir)
+        tip = m_items[idx].cat;
+    if (tip == m_toolTipText) return;
+    m_toolTipText = tip;
+#ifdef QT3_BUILD
+    QToolTip::remove(this);
+    if (!tip.isEmpty()) QToolTip::add(this, tip);
+#else
+    setToolTip(tip);
+#endif
 }
 
 void SideNav::leaveEvent(QEvent* e)
@@ -656,4 +795,68 @@ void SideNav::leaveEvent(QEvent* e)
         m_hover = -1;
         update();
     }
+    if (!m_toolTipText.isEmpty()) {
+        m_toolTipText = QString();
+#ifdef QT3_BUILD
+        QToolTip::remove(this);
+#else
+        setToolTip(QString());
+#endif
+    }
+}
+
+void SideNav::contextMenuEvent(QContextMenuEvent* e)
+{
+    int idx = itemAt(e->pos());
+    QString path;
+    bool onLocal = false;
+    bool canRemove = false;
+    if (idx >= 0) {
+        const NavItem& it = m_items[idx];
+        if (it.kind == NavLocalDir) {
+            onLocal = true;
+            path = it.cat;
+            if (it.id >= 0 && it.id < (int)m_localDirs.size())
+                canRemove = !m_localDirs[it.id].builtin;
+        } else if (it.kind == NavHeader && it.cat == qFromUtf8("__local__")) {
+            onLocal = true;
+        }
+    }
+    if (!onLocal) return;
+#ifdef QT3_BUILD
+    QPopupMenu menu(this);
+    int addId = menu.insertItem(qFromUtf8("添加目录..."));
+    int rmId = -1;
+    if (!path.isEmpty()) {
+        rmId = menu.insertItem(qFromUtf8("移除目录"));
+        if (!canRemove) menu.setItemEnabled(rmId, false);
+    }
+    int picked = menu.exec(e->globalPos());
+    if (picked == addId) emit localDirAddRequested();
+    else if (rmId != -1 && picked == rmId && canRemove) emit localDirRemoveRequested(path);
+#else
+    QMenu menu(this);
+    QAction* addAct = menu.addAction(qFromUtf8("添加目录..."));
+    QAction* rmAct = 0;
+    if (!path.isEmpty()) {
+        rmAct = menu.addAction(qFromUtf8("移除目录"));
+        rmAct->setEnabled(canRemove);
+    }
+    QAction* picked = menu.exec(e->globalPos());
+    if (picked == addAct) emit localDirAddRequested();
+    else if (rmAct && picked == rmAct && canRemove) emit localDirRemoveRequested(path);
+#endif
+}
+
+void SideNav::setLocalVideoDirs(const std::vector<LocalVideoDir>& dirs)
+{
+    m_localDirs = dirs;
+    relayout();
+    update();
+}
+
+void SideNav::setCurrentLocalDir(const QString& path)
+{
+    m_curLocalDir = path;
+    update();
 }

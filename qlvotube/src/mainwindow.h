@@ -9,6 +9,7 @@
 #include "providers/common/provider.h"
 #include "cxengine.h"          /* M7:CxVideoInfo */
 #include "videoui.h"
+#include "sidenav.h"
 #include <qmainwindow.h>
 #include <qwidget.h>
 #include <qlabel.h>
@@ -74,6 +75,9 @@ private slots:
     void onSettingsSaved(const SettingsChangedMap& changed);
     void onUserLoginPlaceholder();
     void onNavAction(int action);
+    void onLocalDirSelected(const QString& path);
+    void onLocalDirAddRequested();
+    void onLocalDirRemoveRequested(const QString& path);
     /* 视频源(providers):切站点 / 切分类 / 点卡片 / 翻页 */
     void onSiteChanged(const QString& providerId);
     void onVideoCategorySelected(const QString& key);
@@ -167,6 +171,10 @@ private:
     enum { kErrSkipStopAt = 3 };        /* 连续最多自动跳 3 次 */
     void saveQueueSnapshot();
     void restoreQueueSnapshot();
+    void loadLocalVideoDirs();
+    void saveLocalVideoDirs();
+    void scanLocalVideoDirAsync(const QString& path, int page, int gen);
+    void showLocalVideoPage(int page); /* 从已扫描全量列表切片,不重扫盘 */
     QRect m_normGeom;
     bool m_fullscreen = false;
     bool m_videoFullscreen = false;  /* 视频全屏态(与 m_fullscreen 互斥) */
@@ -301,6 +309,11 @@ private:
     std::vector<Track> m_videoQueue;
     int m_videoIdx;
     bool m_videoMode;                      /* true=播放/上一首/下一首走视频队列 */
+    /* 本地视频目录 */
+    std::vector<LocalVideoDir> m_localDirs;
+    QString m_curLocalDir;
+    QStringList m_localVideoFiles;         /* 当前目录递归扫描结果(全量,绝对路径) */
+    int m_localScanGen = 0;
     int m_subIdx;            /* 当前字幕轨枚举序(-1=关) */
     std::vector<Playlist> m_library;
     int m_curPlaylistId;

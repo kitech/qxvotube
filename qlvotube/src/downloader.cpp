@@ -27,14 +27,14 @@ QString sanitizeName(const QString& s)
     return t.isEmpty() ? qFromUtf8("video") : t;
 }
 
-QString defaultDir()
+static QString downloadDirDefault()
 {
 #ifdef QT3_BUILD
     const QString home = QDir::homeDirPath();
 #else
     const QString home = QDir::homePath();
 #endif
-    return home + qFromUtf8("/Downloads/qlvotube");
+    return QDir(home).filePath(qFromUtf8("Downloads/qlvotube"));
 }
 
 } // namespace
@@ -53,7 +53,7 @@ bool Downloader::start(const QString& url, const QString& title, long durationMs
 {
     if (m_proc != 0) return false;   // 并发 1
     if (url.isEmpty()) return false;
-    QString dir = outDir.isEmpty() ? defaultDir() : outDir;
+    QString dir = outDir.isEmpty() ? defaultDownloadDir() : outDir;
     QDir d(dir);
     if (!d.exists()) d.mkdir(dir);
     QString out = dir + QChar('/') + sanitizeName(title) + qFromUtf8(".mp4");
@@ -108,6 +108,11 @@ bool Downloader::start(const QString& url, const QString& title, long durationMs
     m_proc = p;
     emitPct(0);
     return true;
+}
+
+QString Downloader::defaultDownloadDir()
+{
+    return downloadDirDefault();
 }
 
 void Downloader::cancel()

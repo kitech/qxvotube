@@ -6,11 +6,19 @@
 #include "LimeScrollBar.h"
 #include <qwidget.h>
 #include <qstringlist.h>
+#include <vector>
 
 class SearchLineEdit;
 class UserInfoPanel;
 class QComboBox;
 class QLabel;
+
+struct LocalVideoDir {
+    QString path;
+    bool builtin;   /* 默认目录:不可删除 */
+    LocalVideoDir() : builtin(false) {}
+    LocalVideoDir(const QString& p, bool b) : path(p), builtin(b) {}
+};
 
 class SideNav : public QWidget {
     Q_OBJECT
@@ -44,6 +52,10 @@ public:
     /* 网络电视地区子项(地区 key 来自 tvlist::regions)：切换当前高亮 */
     void setCurrentNetTvRegion(const QString& region);
 
+    /* 本地视频目录子分类(默认目录 builtin=true 不可删除) */
+    void setLocalVideoDirs(const std::vector<LocalVideoDir>& dirs);
+    void setCurrentLocalDir(const QString& path);
+
 public slots:
     void onNavScroll(int v);
     void onSiteChanged(int index);
@@ -58,6 +70,9 @@ signals:
     void videoCategorySelected(const QString& key);
     void netTvRegionSelected(const QString& region);
     void searchSubmitted(const QString& kw);
+    void localDirSelected(const QString& path);
+    void localDirAddRequested();
+    void localDirRemoveRequested(const QString& path);
 
 protected:
     void paintEvent(QPaintEvent* e);
@@ -66,6 +81,7 @@ protected:
     void leaveEvent(QEvent* e);
     void resizeEvent(QResizeEvent* e);
     void wheelEvent(QWheelEvent* e);
+    void contextMenuEvent(QContextMenuEvent* e);
 
 private:
     enum NavKind {
@@ -76,6 +92,7 @@ private:
         NavRank,        /* 排行榜 → 暂缓提示 */
         NavMyMusic,     /* 我的视频 → 需登录提示(沿用 key) */
         NavLocalVideo,  /* 本地视频 → 占位提示 */
+        NavLocalDir,    /* 本地视频目录子分类(cat=path) */
         NavSiteLive,    /* 站点直播 → 占位提示 */
         NavNetTvRegion, /* 网络电视地区子项(cat = 地区 key) */
         NavVideoCategory, /* 视频源动态分类(key 存在 cat 字段) */
@@ -129,6 +146,9 @@ private:
     QString m_groupVideoCats;
     QString m_curVideoCat;
     bool m_videoCatsLoading;      /* 分类网络请求进行中 → 标题右侧画 … */
+    std::vector<LocalVideoDir> m_localDirs;
+    QString m_curLocalDir;
+    QString m_toolTipText;
 };
 
 #endif // SIDENAV_H
