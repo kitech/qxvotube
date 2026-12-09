@@ -1491,7 +1491,7 @@ void MainWindow::setupVideoProviders()
         ids.append(m_providers[i]->id());
     }
     applyBilibiliCredentials(Config::value(qFromUtf8("bilibili.cookie")));
-    ids.append(qFromUtf8("retv"));   /* 占位站点:retv美剧(暂未实现,仅列表入口) */
+    applyRetvCredentials();
     if (getenv("QLVOTUBE_DEBUG") != 0)
 #if QT_VERSION >= 0x060000
         qDebug() << "providers:" << int(m_providers.size()) << "sources"
@@ -1511,6 +1511,21 @@ void MainWindow::applyBilibiliCredentials(const QString& cookie)
     for (int i = 0; i < m_providers.size(); ++i)
         if (m_providers[i]->id() == qFromUtf8("bilibili"))
             m_providers[i]->setCredentials(c);
+}
+
+void MainWindow::applyRetvCredentials()
+{
+    QString pw = qenv("RETV_PASS");
+    if (pw.isEmpty()) pw = qenv("PASSWORD");
+    if (pw.isEmpty()) pw = Config::value(qFromUtf8("retv.password"));
+    for (int i = 0; i < m_providers.size(); ++i) {
+        if (m_providers[i] && m_providers[i]->id() == qFromUtf8("retv")) {
+            QVariantMap c;
+            c.insert(qFromUtf8("password"), pw);
+            m_providers[i]->setCredentials(c);
+            break;
+        }
+    }
 }
 
 void MainWindow::verifyBilibiliAuth()
@@ -1558,36 +1573,6 @@ void MainWindow::onSiteChanged(const QString& providerId)
     if (sideNav) sideNav->setFavoritesSelected(false);
     sideNav->setCurrentNetTvRegion(QString());
     if (contentView) contentView->setPlayingVideoId(QString());
-
-    /* retv 美剧:占位站点,暂未实现(仅站点入口 + 空列表提示) */
-    if (providerId == qFromUtf8("retv")) {
-        sideNav->clearVideoCategories();
-        sideNav->setVideoCategoriesLoading(false);
-        m_videoTitles.clear();
-        m_videoCards.clear();
-        m_videoIds.clear();
-        m_videoQueue.clear();
-        m_videoIdx = -1;
-        m_videoMode = false;
-        m_gridChip = QString();
-        m_chipList.clear();
-        m_gridPage = 1;
-        m_gridHasMore = false;
-        m_gridLoading = false;
-        m_gridIsSearch = false;
-        m_gridSearchKw = QString();
-        ++m_gridGen;                       /* 作废在途请求 */
-        const QString siteKey = QString::fromUtf8("site.") + providerId;
-        QString siteName = _(qToUtf8(siteKey).data());
-        if (siteName.isEmpty() || siteName == siteKey) siteName = providerId;
-        m_gridSiteName = siteName;
-        if (contentView) {
-            contentView->showVideoGrid(siteName);
-            contentView->replaceVideoCards(std::vector<VideoCard>(), false);
-        }
-        SharedStatusBar::instance()->showMessage(_("site.retv_todo"), 3000);
-        return;
-    }
 
     for (int i = 0; i < m_providers.size(); ++i)
         if (m_providers[i]->id() == providerId) {
@@ -2300,8 +2285,16 @@ void MainWindow::openSettings()
     ahint->setMinimumHeight(44);
 #endif
     apage->addWidget(ahint);
+
+    StringConfigItem* retvPwItem = new StringConfigItem(
+        "retv/password", Config::value(qFromUtf8("retv.password")),
+        qFromUtf8("retv 访问密码"), apage);
+    retvPwItem->lineEdit()->setEchoMode(QLineEdit::Password);
+    apage->addLabeledControl(qFromUtf8("retv 密码"),
+                             retvPwItem->lineEdit());
     dlg->addCategory(_("settings.account_tab"), apage);
     dlg->registerConfigItem(cookieItem);
+    dlg->registerConfigItem(retvPwItem);
 
     /* —— 关于页 —— */
     CategoryPage* about = new CategoryPage(_("menu.help"), dlg);
@@ -2334,6 +2327,17 @@ void MainWindow::onSettingsSaved(const SettingsChangedMap& changed)
             m_gridPage = 1;
             m_gridLoading = false;
             loadVideoPage(1);            /* 登录态变化:刷新当前动态 */
+        }
+    }
+    if (changed.contains("retv/password")) {
+        Config::setValue(qFromUtf8("retv.password"),
+                         changed["retv/password"].toString());
+        applyRetvCredentials();
+        if (m_curProv != 0 && m_curProv->id() == qFromUtf8("retv")) {
+            m_curProv->cancel();
+            m_gridPage = 1;
+            m_gridLoading = false;
+            loadVideoPage(1);
         }
     }
     if (changed.contains("cache/image_max_mb")) {
@@ -4056,6 +4060,8 @@ void MainWindow::customEvent(CustomEventBase* event)
                 const QString rest = e->text.mid(sep + 5);
                 const int code = rest.section(QChar('|'), 0, 0).toInt();
                 const QString msg = rest.section(QChar('|'), 1);
+                if (e->page <= 1 && contentView)
+                    contentView->clearVideoCards();   /* 首屏错误:清旧卡片,错误 footer 回到顶部 */
                 m_gridLoading = false;
                 showVideoError(site + qFromUtf8(" p")
                                    + QString::number(e->page), msg,

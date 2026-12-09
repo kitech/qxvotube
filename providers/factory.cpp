@@ -5,6 +5,7 @@
 #include "douyin/douyinprovider.h"
 #include "xiaohongshu/xiaohongshuprovider.h"
 #include "netflix/netflixprovider.h"
+#include "retv/retvprovider.h"
 
 namespace qxv {
 
@@ -16,6 +17,7 @@ QList36<VideoProvider*> createProviders() {
     l.append(new DouyinProvider());
     l.append(new XiaohongshuProvider());
     l.append(new NetflixProvider());
+    l.append(new RetvProvider());
     return l;
 }
 
