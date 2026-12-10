@@ -1,6 +1,16 @@
 #include "compat34.h"
 #include "eng_mpv.h"
 #include "cxmpv_def.h"
+
+// 本 app 设置 → mpv hwdec 值;auto 交给 mpv 自己按平台探测
+static QString cxMpvHwdec(const QString& pref)
+{
+    if (pref == qFromUtf8("off"))
+        return qFromUtf8("no");
+    if (pref.isEmpty() || pref == qFromUtf8("auto"))
+        return qFromUtf8("auto-safe");
+    return pref;
+}
 #include "renderer_mpvgl.h"
 #include <qglobal.h>
 // Quick 路仅 Qt6+ 编(renderer_quick/qmpv 在 cxvideo.pri 里 greaterThan(5) 才入
@@ -224,6 +234,12 @@ bool CXEngineMpv::cxOpenCore(const QString& url, bool glRoute)
     api.mpv_set_option_string(mpv, "input-vo-keyboard", "no");
     api.mpv_set_option_string(mpv, "cache", "yes");
     api.mpv_set_option_string(mpv, "keep-open", "no");
+    // 本 app 说了算:不读命令行播放器的全局配置/脚本
+    api.mpv_set_option_string(mpv, "config", "no");
+    api.mpv_set_option_string(mpv, "load-scripts", "no");
+    // 硬解:auto-safe = mpv 白名单逐个试(含 videotoolbox/d3d11va/nvdec/vaapi)
+    const QByteArray hwdec = qToUtf8(cxMpvHwdec(m_hwPref));
+    api.mpv_set_option_string(mpv, "hwdec", hwdec.data());
     if (getenv("CX_MPV_DEBUG") != 0) {
         api.mpv_set_option_string(mpv, "terminal", "yes");
         api.mpv_set_option_string(mpv, "msg-level", "all=v");
@@ -780,8 +796,12 @@ CxVideoInfo CXEngineMpv::videoInfo() const
         const QString hw = QString::fromLatin1(s);
         if (hw != QString::fromLatin1("no"))
             info.hw = hw;
+        else
+            info.hwReason = QString::fromUtf8("mpv hwdec 未启用或已回落");
         if (api.mpv_free != 0)
             api.mpv_free(s);
+    } else {
+        info.hwReason = QString::fromUtf8("mpv 未报告 hwdec-current");
     }
     const double fps = 0.0;
     if (api.mpv_get_property != 0) {

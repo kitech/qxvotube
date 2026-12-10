@@ -38,6 +38,7 @@ public:
     bool isAvailable() const { return true; }
 
     void setNetOptions(const CxNetOptions& o) { m_net = o; }
+    void setHwPreference(const QString& p) { m_hwPref = p; }
     bool open(const QString& url);
     bool openAsync(const QString& url);   // 非虚:仅本类提供,GUI 不阻塞
     void setRotation(int deg);            // 画面顺时针旋转(0/90/180/270)
@@ -55,12 +56,13 @@ public:
     CxBufferInfo bufferInfo() const; // 缓冲四项(前沿/队列字节/上限/速度)
     const char* aoBackend() const; // M2.1:当前 AO 后端(诊断/自测)
     // M7:宽高/codec/码率/fps(open 时采集);hw/宽高/codec 再实时覆盖,
-    // 因为硬解失败会在首帧时回落到软解(cxffdec 会清 m_hwName),不能快照。
+    // 因为硬解失败会在首帧时回落到软解(cxffdec 会清 m_hw),不能快照。
     CxVideoInfo videoInfo() const
     {
         CxVideoInfo i = m_info;
         const char* hw = hwName();
         i.hw = hw != 0 ? QString::fromLatin1(hw) : QString();
+        i.hwReason = (m_dec != 0) ? m_dec->hwReason() : QString();
         if (m_dec != 0) {
             if (m_dec->width() > 0)  i.width  = m_dec->width();
             if (m_dec->height() > 0) i.height = m_dec->height();
@@ -166,6 +168,7 @@ private:
     };
     OpenState m_openState;
     CxVideoInfo m_info;        // M7:播放信息
+    QString m_hwPref;          // 硬解偏好("auto"/"off"/API 名)
     QString m_subFile;         // 外挂 SRT(open 重建后重挂)
     QString m_subCur;          // 当前已 emit 的字幕文本(变化才发)
     CxFFSubTimeline m_subTl;   // 内嵌 cue(open 清零重建)

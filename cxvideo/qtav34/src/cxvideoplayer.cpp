@@ -30,6 +30,8 @@ bool CXVideoPlayer::setEngine(CxEngineType type)
         m_engine = cxEngineCreateFor(type);
     wireEngine();
     if (m_engine) m_engine->setNetOptions(m_net);
+    if (m_engine && !m_hwPref.isEmpty())
+        m_engine->setHwPreference(m_hwPref);
     return m_engine != 0;
 }
 
@@ -37,6 +39,12 @@ void CXVideoPlayer::setNetOptions(const CxNetOptions& o)
 {
     m_net = o;
     if (m_engine) m_engine->setNetOptions(o);
+}
+
+void CXVideoPlayer::setHwPreference(const QString& p)
+{
+    m_hwPref = p;
+    if (m_engine) m_engine->setHwPreference(p);
 }
 
 void CXVideoPlayer::setRenderer(CXVideoRenderer* r){

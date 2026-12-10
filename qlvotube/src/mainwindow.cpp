@@ -141,6 +141,7 @@ static void scanLocalDirRecursive(const QString& dir, QStringList* out,
 #include "qlcompat34.h"
 #include "cxvideoplayer.h"
 #include "cxengine.h"
+#include "cffhw.h"            /* 硬解:本机后端候选(设置页) */
 #include "renderer_gl.h"     /* M5-A:ffmpeg 路 GL 渲染器 */
 #include "cxdpr.h"            /* 视频详情:设备像素比 dpr */
 #include "videorendererfactory.h"   /* M6:输出后端可配置(cxvideo-vo.md) */
@@ -752,10 +753,16 @@ void MainWindow::buildCentralWidget()
         CxVideoOut vo = cxCreateVideoOut(videoPane->surface(),
                                          Config::value("video.out"),
                                          envOut != 0 ? qFromUtf8(envOut) : QString());
+        m_videoOutName = vo.name;
         m_rendererWidget = vo.widget;
         m_videoRenderer = vo.renderer;
         if (vo.widget != 0)
             videoPane->setRendererWidget(vo.widget);
+        else
+            SharedStatusBar::instance()->showMessageTyped(
+                qFromUtf8("输出后端不可用:") + vo.name
+                    + qFromUtf8("（") + vo.why + qFromUtf8("）"),
+                StatusError, 6000);
         if (getenv("QLVOTUBE_DEBUG") != 0) {
 #if QT_VERSION >= 0x060000
             qDebug() << "video out:" << vo.name << "(" << vo.why << ")";
@@ -1200,15 +1207,31 @@ void MainWindow::ensurePlayerReady()
         return;
     if (m_player->engine() != 0)
         return;
-    /* M5-A:嵌入首选 ffmpeg(渲染器可控);编内缺失则回落 auto
-     * QA/排障:QLVOTUBE_ENGINE=mpv 强制走 libmpv(mpv-gl 路) */
+    /* 硬解偏好:env(QA) > config;auto = 每次起播按 codec 运行期探测 */
+    {
+        const char* hwEnv = getenv("QXVOTUBE_HWDEC");
+        QString hwPref = (hwEnv != 0 && hwEnv[0] != '\0')
+                         ? qFromUtf8(hwEnv) : Config::value("video.hwdec");
+        if (!hwPref.isEmpty())
+            m_player->setHwPreference(hwPref);
+    }
+    /* 播放引擎:env(QA) > config;auto = 原探测序(cmdmpv→libmpv→ffmpeg) */
     const char* want = getenv("QLVOTUBE_ENGINE");
-    bool wantMpv = want != 0 && strcmp(want, "mpv") == 0;
-    if (wantMpv) {
-        if (!m_player->setEngine(CxEngineMpv))
-            m_player->setEngine(CxEngineAuto);
-    } else if (!m_player->setEngine(CxEngineFfmpeg)) {
-        m_player->setEngine(CxEngineAuto);
+    QString engPref = (want != 0 && want[0] != '\0')
+                      ? qFromUtf8(want) : Config::value("video.engine");
+    if (engPref.isEmpty())
+        engPref = qFromUtf8("auto");
+    CxEngineType et = CxEngineAuto;
+    if (engPref == qFromUtf8("ffmpeg"))       et = CxEngineFfmpeg;
+    else if (engPref == qFromUtf8("mpv"))     et = CxEngineMpv;
+    else if (engPref == qFromUtf8("mpv-cmd")) et = CxEngineMpvCmd;
+    if (!m_player->setEngine(et)) {
+        /* 固定引擎不可用/auto 全缺:如实报错,不偷换 */
+        SharedStatusBar::instance()->showMessageTyped(
+            et == CxEngineAuto
+                ? qFromUtf8("无可用播放引擎")
+                : qFromUtf8("引擎不可用:") + engPref,
+            StatusError, 5000);
     }
     m_player->setHostWidget(videoPane->surface());
     m_player->setRenderer(m_videoRenderer);
@@ -2215,6 +2238,28 @@ void MainWindow::openSettings()
         "video/out", cxResolveVideoOut(Config::value("video.out"), QString()), "",
         cxAvailableVideoOuts(), vpage);
     vpage->addLabeledControl(_("settings.videoout_label"), voutItem->comboBox());
+    /* 播放引擎 + 硬解:候选都由本机探测生成 */
+    QString engCur = Config::value("video.engine");
+    if (engCur.isEmpty()) engCur = qFromUtf8("auto");
+    SelectConfigItem* engItem = new SelectConfigItem(
+        "video/engine", engCur, "", cxAvailableEngines(), vpage);
+    vpage->addLabeledControl(_("settings.engine_label"), engItem->comboBox());
+    QStringList hwOpts;
+    hwOpts << qFromUtf8("auto") << qFromUtf8("off");
+    hwOpts += cffHwNames();
+    QString hwCur = Config::value("video.hwdec");
+    if (hwCur.isEmpty()) hwCur = qFromUtf8("auto");
+    SelectConfigItem* hwItem = new SelectConfigItem(
+        "video/hwdec", hwCur, "", hwOpts, vpage);
+    vpage->addLabeledControl(_("settings.hwdec_label"), hwItem->comboBox());
+    QLabel* hhint = new QLabel(_("settings.hwdec_hint"), vpage);
+#if QT_VERSION >= 0x040000
+    hhint->setWordWrap(true);
+#else
+    hhint->setAlignment(Qt::WordBreak | Qt::AlignLeft);
+    hhint->setMinimumHeight(28);
+#endif
+    vpage->addWidget(hhint);
     QLabel* vhint = new QLabel(_("settings.videoout_hint"), vpage);
 #if QT_VERSION >= 0x040000
     vhint->setWordWrap(true);
@@ -2230,6 +2275,8 @@ void MainWindow::openSettings()
 
     dlg->addCategory(_("settings.videoout_tab"), vpage);
     dlg->registerConfigItem(voutItem);
+    dlg->registerConfigItem(engItem);
+    dlg->registerConfigItem(hwItem);
 
     /* —— 播放分辨率页(M7):默认 360P —— */
     CategoryPage* qpage = new CategoryPage(_("settings.quality_tab"), dlg);
@@ -2391,6 +2438,17 @@ void MainWindow::onSettingsSaved(const SettingsChangedMap& changed)
         Config::setValue("video.out", changed["video/out"].toString());
         SharedStatusBar::instance()->showMessage(
             _("settings.videoout_hint"), 3000);
+    }
+    if (changed.contains("video/engine")) {
+        Config::setValue("video.engine", changed["video/engine"].toString());
+        SharedStatusBar::instance()->showMessage(
+            qFromUtf8("播放引擎已保存，下次启动生效"), 3000);
+    }
+    if (changed.contains("video/hwdec")) {
+        /* 每次起播按 codec 重选,无需重启进程 */
+        Config::setValue("video.hwdec", changed["video/hwdec"].toString());
+        SharedStatusBar::instance()->showMessage(
+            qFromUtf8("硬解设置已保存，下次起播生效"), 3000);
     }
 }
 
@@ -2710,6 +2768,9 @@ void MainWindow::applyVideoInfo()
     if (m_player == 0 || videoPane == 0)
         return;
     CxVideoInfo vi = m_player->videoInfo();
+    vi.engine = m_player->engine() != 0
+                ? QString::fromLatin1(m_player->engine()->name()) : QString();
+    vi.videoOut = m_videoOutName;
     vi.quality = m_curQuality.isEmpty() ? vi.quality : m_curQuality;
     vi.requestedQuality = m_curRequested;
     vi.degraded = m_curDegraded;

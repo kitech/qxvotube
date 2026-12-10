@@ -4,6 +4,7 @@
 #include "cxvideo_global.h"
 #include <qobject.h>
 #include <qstring.h>
+#include <qstringlist.h>
 
 class CXVideoRenderer;
 class QWidget;
@@ -27,7 +28,10 @@ struct CxVideoInfo {
     int     width;              // 解码器输出宽
     int     height;             // 解码器输出高
     QString codec;              // h264/hevc/av1...
-    QString hw;                 // vaapi/cuda/...;空=软解
+    QString hw;                 // videotoolbox/vaapi/...;空=软解
+    QString hwReason;           // 软解原因(空=无;详情页如实显示)
+    QString engine;             // 实际引擎名(ffmpeg/mpv/mpv-cmd)
+    QString videoOut;           // 实际输出后端(metal/gl/xv/...)
     qint64  bitrateKbps;        // 容器/流码率;0=未知
     double  fps;                // avg_frame_rate;0=未知
     QString quality;            // 实际档位(Stream.quality)
@@ -61,6 +65,9 @@ public:
 
     // 直链网络选项(默认空实现;引擎在 open() 时使用)
     virtual void setNetOptions(const CxNetOptions&) { }
+
+    // 硬解偏好("auto"/"off"/具体 API 名;默认 auto)
+    virtual void setHwPreference(const QString&) { }
 
     virtual bool open(const QString& url) { m_url = url; return true; }
     virtual void close() { m_url = QString(); }
@@ -139,5 +146,8 @@ protected:
 CXEngine* cxEngineCreateFor(CxEngineType type);
 // auto 链:cmdmpv → libmpv(dlopen)→ ffmpeg(M2);全缺返回 0
 CXEngine* cxEngineCreateDefault();
+// 引擎候选(本机可用;含 auto)与按设置创建(固定项不可用返回 0)
+QStringList cxAvailableEngines();
+CXEngine* cxEngineCreatePreferred(const QString& pref);
 
 #endif // CXENGINE_H

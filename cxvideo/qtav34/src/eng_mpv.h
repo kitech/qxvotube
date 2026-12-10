@@ -21,6 +21,7 @@ public:
     bool isAvailable() const;
 
     void setNetOptions(const CxNetOptions& o) { m_net = o; }
+    void setHwPreference(const QString& p) { m_hwPref = p; }
     bool open(const QString& url);
     void close();
     bool play();
@@ -74,6 +75,7 @@ private:
                     h_rc(0), m_renderPath(0), m_glv(0)
                     , m_quickRender(false), m_seekTarget(-1)
                     , m_posMs(0), m_durMs(0) { }
+    QString m_hwPref;          // 硬解偏好("auto"/"off"/API 名)
     void closeInternal();
     void dispatchEvent(const CXMpvUiEvent* ev);
     bool cxOpenCore(const QString& routeUrl, bool glRoute);

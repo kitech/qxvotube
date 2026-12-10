@@ -157,11 +157,13 @@ CxVideoOut cxCreateVideoOut(QWidget* host, const QString& out,
             r.why = qFromUtf8("config/env");
             return r;
         }
-        CxVideoOut re = cxTryCreate(host, qFromUtf8("raster"));
-        re.why = QString::fromUtf8("回退:%1(%2)")
-                     .arg(want)
-                     .arg(r.why.isEmpty() ? qFromUtf8("不可用") : r.why);
-        return re;
+        // 固定项失败不再悄悄替换:如实返回空 + 原因
+        CxVideoOut none;
+        none.widget = 0;
+        none.renderer = 0;
+        none.name = want;
+        none.why = r.why.isEmpty() ? qFromUtf8("不可用") : r.why;
+        return none;
     }
 
     const QStringList chain = cxAutoChain();

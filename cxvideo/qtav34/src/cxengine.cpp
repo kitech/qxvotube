@@ -4,8 +4,8 @@
 #include "eng_mpv_cmd.h"
 #include "eng_ffmpeg.h"
 
-// 探测顺序:cmdmpv → libmpv(dlopen)→ ffmpeg(自研,M2)
-// (libmpv 与 cmdmpv 分引擎实现;探测顺序按用户要求 cmdmpv 优先)
+// 探测顺序:ffmpeg(自研,M2)→ libmpv(dlopen)→ cmdmpv
+// (libmpv 与 cmdmpv 分引擎实现;默认取控制能力完整的进程内引擎)
 CXEngine* cxEngineCreateFor(CxEngineType type)
 {
 #ifdef WITH_CX_ENGINE_MPV
@@ -38,13 +38,16 @@ CXEngine* cxEngineCreateFor(CxEngineType type)
 
 CXEngine* cxEngineCreateDefault()
 {
-    // 1) cmdmpv:mpv 命令行子进程(仅进程级控制,M2 接 IPC)
+    // 1) ffmpeg 自研内核:解码+渲染全在进程内,暂停/seek/字幕/缓冲可控,
+    //    且渲染由自绘输出后端独占窗口(不与 --wid 抢画面)
+#ifdef WITH_CX_ENGINE_FFMPEG
     {
-        CXEngineMpvCmd* c = new CXEngineMpvCmd();
-        if (c->isAvailable())
-            return c;
-        delete c;
+        CXEngineFfmpeg* f = new CXEngineFfmpeg();
+        if (f->isAvailable())
+            return f;
+        delete f;
     }
+#endif
     // 2) libmpv:dlopen 内嵌
 #ifdef WITH_CX_ENGINE_MPV
     {
@@ -54,14 +57,38 @@ CXEngine* cxEngineCreateDefault()
         delete m;
     }
 #endif
-    // 3) ffmpeg 软解自研内核(M2,M2.0:解码+渲染,无音频主时钟)
-#ifdef WITH_CX_ENGINE_FFMPEG
+    // 3) cmdmpv:mpv 命令行子进程(--wid 原生窗;控制走 IPC)
     {
-        CXEngineFfmpeg* f = new CXEngineFfmpeg();
-        if (f->isAvailable())
-            return f;
-        delete f;
+        CXEngineMpvCmd* c = new CXEngineMpvCmd();
+        if (c->isAvailable())
+            return c;
+        delete c;
     }
-#endif
+    return 0;
+}
+
+QStringList cxAvailableEngines()
+{
+    QStringList l;
+    l << qFromUtf8("auto");
+    CXEngine* e = cxEngineCreateFor(CxEngineFfmpeg);
+    if (e != 0) { l << qFromUtf8("ffmpeg"); delete e; }
+    e = cxEngineCreateFor(CxEngineMpv);
+    if (e != 0) { l << qFromUtf8("mpv"); delete e; }
+    e = cxEngineCreateFor(CxEngineMpvCmd);
+    if (e != 0) { l << qFromUtf8("mpv-cmd"); delete e; }
+    return l;
+}
+
+CXEngine* cxEngineCreatePreferred(const QString& pref)
+{
+    if (pref.isEmpty() || pref == qFromUtf8("auto"))
+        return cxEngineCreateDefault();
+    if (pref == qFromUtf8("ffmpeg"))
+        return cxEngineCreateFor(CxEngineFfmpeg);
+    if (pref == qFromUtf8("mpv"))
+        return cxEngineCreateFor(CxEngineMpv);
+    if (pref == qFromUtf8("mpv-cmd"))
+        return cxEngineCreateFor(CxEngineMpvCmd);
     return 0;
 }

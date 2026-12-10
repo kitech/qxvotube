@@ -27,6 +27,9 @@ public:
     void setNetOptions(const CxNetOptions& o);
     const CxNetOptions& netOptions() const { return m_net; }
 
+    // 硬解偏好:存起来,setEngine 时透传给新引擎
+    void setHwPreference(const QString& p);
+
     void setRenderer(CXVideoRenderer* r);
     void setHostWidget(QWidget* w);
 
@@ -93,6 +96,7 @@ private:
 
     CXEngine* m_engine;
     CxNetOptions m_net;
+    QString m_hwPref;
     CXVideoState m_state;
     double m_rate;
     int m_volume;

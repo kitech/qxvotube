@@ -301,6 +301,7 @@ private:
     QString m_curRequested;       /* M7:请求档位 */
     bool m_curDegraded;           /* M7 */
     QString m_curWebUrl;          /* M7:当前视频网页地址 */
+    QString m_videoOutName;       /* 实际输出后端(详情页显示) */
     QString m_curPlayUrl;         /* 当前已解析播放流URL(用于播放失败换源) */
     QString m_curPlayId;          /* 当前播放视频id(用于播放失败换源) */
     QString m_playFallbackTriedKey; /* 已尝试换源的 key(id|url),防循环 */

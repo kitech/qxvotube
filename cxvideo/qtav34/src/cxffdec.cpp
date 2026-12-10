@@ -5,10 +5,12 @@
 #include <string.h>
 
 // M4-A:get_format 回调(命中 hw pixfmt 才走硬路径;未命中取首个软路格式)
-static int cxCurHwPix = AV_PIX_FMT_NONE;
-static AVPixelFormat cxHwGetFormatCb(AVCodecContext* /*ctx*/,
+// opaque 指回 decoder,多实例互不串味(旧文件级静态已删)
+static AVPixelFormat cxHwGetFormatCb(AVCodecContext* ctx,
                                      const AVPixelFormat* fmts)
 {
+    CxDecoder* self = (CxDecoder*)ctx->opaque;
+    const int cxCurHwPix = (self != 0) ? self->hwPixFmt() : AV_PIX_FMT_NONE;
     if (cxCurHwPix != AV_PIX_FMT_NONE) {
         for (int i = 0; fmts[i] != AV_PIX_FMT_NONE; i++) {
             if (fmts[i] == (AVPixelFormat)cxCurHwPix)
@@ -26,7 +28,7 @@ static AVPixelFormat cxHwGetFormatCb(AVCodecContext* /*ctx*/,
 CxDecoder::CxDecoder()
     : m_ctx(0), m_stream(0), m_frame(0), m_out(0), m_sws(0),
       m_swsW(-1), m_swsH(-1), m_swsPix(-1), m_flushed(false)
-      , m_hwType(CxFFHwNone), m_hwName(0), m_hwDev(0), m_hwOut(0)
+      , m_hwLogged(false), m_hwOut(0)
 {
 }
 
@@ -35,7 +37,7 @@ CxDecoder::~CxDecoder()
     close();
 }
 
-bool CxDecoder::init(AVStream* s, QString* err)
+bool CxDecoder::init(AVStream* s, QString* err, const char* hwPrefer)
 {
     m_stream = s;
     if (s == 0 || s->codecpar == 0) {
@@ -55,8 +57,8 @@ bool CxDecoder::init(AVStream* s, QString* err)
     avcodec_parameters_to_context(m_ctx, s->codecpar);
     m_ctx->pkt_timebase = s->time_base; // FFmpeg 7: pts 换算必要
 
-    // M4-A:硬解优先(vaapi → cuda);不命中/不成功静默落软解(非失败)
-    initHw();
+    // M4-A:硬解优先(运行期枚举,按设置筛选);不命中静默落软解(非失败)
+    initHw(dec, hwPrefer);
     if (avcodec_open2(m_ctx, dec, 0) < 0) {
         if (err) *err = QString("open decoder failed");
         close();
@@ -72,22 +74,19 @@ bool CxDecoder::init(AVStream* s, QString* err)
     return true;
 }
 
-// M4-A:探活 vaapi/cuda;命中则挂 device ctx + get_format 回调
-bool CxDecoder::initHw()
+// M4-A:按 codec + 设置挑硬解;命中则挂 device ctx + get_format 回调
+bool CxDecoder::initHw(const AVCodec* dec, const char* prefer)
 {
-    int hwType = cffHwProbe();
-    if (hwType == CxFFHwNone)
+    CxFFHwChoice c;
+    if (!cffHwSelect(dec, prefer, &c, &m_hwWhy))
         return false;
     AVBufferRef* dev = 0;
-    if (!cffHwDeviceCtxCreate(hwType, &dev))
+    if (!cffHwDeviceCtxCreate(c.deviceType, &dev))
         return false;
+    m_ctx->opaque = this;              // get_format 回调按实例取 pixfmt
     m_ctx->get_format = cxHwGetFormatCb;
-    m_ctx->hw_device_ctx = av_buffer_ref(dev); // ctx 持独立的第二引用
-    av_buffer_unref(&dev);                    // 探活 ref 交还
-    cxCurHwPix = cffHwPixFmt(hwType);
-    m_hwDev = dev;
-    m_hwType = hwType;
-    m_hwName = cffHwTypeName(hwType);
+    m_ctx->hw_device_ctx = dev;        // 所有权交给解码器 ctx
+    m_hw = c;
     return true;
 }
 
@@ -111,13 +110,8 @@ void CxDecoder::close()
         av_frame_free(&m_hwOut);
         m_hwOut = 0;
     }
-    if (m_hwDev != 0) {
-        av_buffer_unref(&m_hwDev);
-        m_hwDev = 0;
-    }
-    m_hwType = CxFFHwNone;
-    m_hwName = 0;
-    cxCurHwPix = AV_PIX_FMT_NONE;
+    m_hw = CxFFHwChoice();
+    m_hwWhy = QString();
     if (m_sws != 0) {
         sws_freeContext(m_sws);
         m_sws = 0;
@@ -166,7 +160,7 @@ AVFrame* CxDecoder::decode(AVPacket* pkt)
         int r = avcodec_receive_frame(m_ctx, m_frame);
         if (r == 0) {
             // M4-A:hw surface(格式非 SW)当场下载;失败丢本帧不毒管线
-            bool isHw = (m_hwType != CxFFHwNone) &&
+            bool isHw = (m_hw.deviceType != AV_HWDEVICE_TYPE_NONE) &&
                         av_pix_fmt_desc_get((AVPixelFormat)m_frame->format) != 0 &&
                         (av_pix_fmt_desc_get((AVPixelFormat)m_frame->format)->flags &
                          AV_PIX_FMT_FLAG_HWACCEL) != 0;
@@ -177,28 +171,34 @@ AVFrame* CxDecoder::decode(AVPacket* pkt)
                 if (m_hwOut != 0) {
                     av_frame_unref(m_hwOut);
                     if (cffHwDownload(m_frame, m_hwOut)) {
-                        // M7-fix(mac 取证):下载后的系统内存帧形态
-                        qWarning("[dec] hw dl fmt=%d -> sw fmt=%d %dx%d",
-                                 m_frame->format, m_hwOut->format,
-                                 m_hwOut->width, m_hwOut->height);
+                        // M7-fix(mac 取证):下载后的系统内存帧形态(仅首帧)
+                        if (!m_hwLogged) {
+                            m_hwLogged = true;
+                            qWarning("[dec] hw dl fmt=%d -> sw fmt=%d %dx%d",
+                                     m_frame->format, m_hwOut->format,
+                                     m_hwOut->width, m_hwOut->height);
+                        }
                         AVFrame* c = av_frame_clone(m_hwOut);
                         if (c != 0) {
                             m_stash.push_back(c);
                             ok = true;
                         }
+                    } else {
+                        // 解码器给了 hw 帧却下载失败:记入进程内黑名单,
+                        // 本片丢帧继续,下个视频不再选它
+                        cffHwMarkFailed(m_hw.deviceType, m_ctx->codec_id);
+                        m_hwWhy = QString::fromUtf8("hw 帧下载失败");
                     }
                 }
             } else {
                 // 探活命中但 get_format 失败 → decoder 内部回软路:
-                // 熄火 hw 名(报告真实形态),our 引用一并收
-                if (m_hwType != CxFFHwNone && m_hwName != 0) {
-                    m_hwName = 0;
-                    m_hwType = CxFFHwNone;
-                    cxCurHwPix = AV_PIX_FMT_NONE;
-                    if (m_hwDev != 0) {
-                        av_buffer_unref(&m_hwDev);
-                        m_hwDev = 0;
-                    }
+                // 熄火 hw 名(报告真实形态)
+                if (m_hw.deviceType != AV_HWDEVICE_TYPE_NONE) {
+                    // 设备能建但该 codec 解不动(如本机 cuda):记入失败记忆,
+                    // 下个同 codec 视频不再重试
+                    cffHwMarkFailed(m_hw.deviceType, m_ctx->codec_id);
+                    m_hwWhy = QString::fromUtf8("get_format 回退软解");
+                    m_hw = CxFFHwChoice();
                 }
                 AVFrame* c = av_frame_clone(m_frame);
                 if (c != 0) {

@@ -254,7 +254,9 @@ bool CXEngineFfmpeg::finishOpen(AVFormatContext* fmt)
     m_dec = new CxDecoder();
     if (m_vIdx >= 0) {
         QString err;
-        if (!m_dec->init(fmt->streams[m_vIdx], &err)) {
+        const char* hwPref = m_hwPref.isEmpty()
+                             ? "auto" : qToUtf8(m_hwPref).data();
+        if (!m_dec->init(fmt->streams[m_vIdx], &err, hwPref)) {
             emit noticedError((int)CxErrDecode, err);
             close();
             return false;
