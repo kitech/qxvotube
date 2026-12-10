@@ -179,6 +179,7 @@ static void scanLocalDirRecursive(const QString& dir, QStringList* out,
 #include <fstream>
 #include <cmath>
 #include <stdint.h>
+#include <stdio.h>
 #include <qcolor.h>
 
 #include "app_icon.xpm"
@@ -471,6 +472,7 @@ MainWindow::MainWindow(QWidget* parent)
     , m_gridIsSearch(false)
     , m_videoIdx(-1)
     , m_videoMode(false)
+    , m_playFallbackInFlight(false)
     , m_localScanGen(0)
     , m_favMode(false)
     , m_subIdx(-1)
@@ -2084,6 +2086,11 @@ void MainWindow::playVideoAt(int index)
     m_curWebUrl = QString();
     for (size_t k = 0; k < m_videoCards.size(); ++k)
         if (m_videoCards[k].id == id) { m_curWebUrl = m_videoCards[k].webUrl; break; }
+    /* 播放期换源状态:新播放请求清空 */
+    m_curPlayId = id;
+    m_curPlayUrl = QString();
+    m_playFallbackTriedKey = QString();
+    m_playFallbackInFlight = false;
     /* M7:默认分辨率(360P;auto=传空走源默认) */
     const QString wantQ = cxResolveQuality(Config::value("video.quality"));
     auto onResolved = [this, index](const qxv::Result& r,
@@ -3708,6 +3715,73 @@ void MainWindow::onPlayerError(int code, const QString& msg)
             StatusError, 8000);
         return;
     }
+    /* 播放期换源进行中:等待结果,避免重复停止/重复换源 */
+    if (m_videoMode && m_playFallbackInFlight && pos <= 3000) {
+        fprintf(stderr, "[QLVOTUBE][playback] error ignored while fallback in flight: code=%d msg=%s\n",
+                code, qToUtf8(msg).data());
+        return;
+    }
+    /* 播放期早期失败(未真正起播):尝试 provider 换源一次 */
+    if (m_videoMode && m_curProv != 0 && !m_playFallbackInFlight
+        && !m_curPlayId.isEmpty() && !m_curPlayUrl.isEmpty()
+        && pos <= 3000) {
+        const QString fbKey = m_curPlayId;
+        if (m_playFallbackTriedKey != fbKey) {
+            m_playFallbackTriedKey = fbKey;
+            m_playFallbackInFlight = true;
+            const QString failedUrl = m_curPlayUrl;
+            const QString failedId = m_curPlayId;
+            const int gen = m_gridGen;
+            const int idx = m_videoIdx;
+            fprintf(stderr, "[QLVOTUBE][playback] early play error, try fallback: code=%d id=%s url=%s msg=%s\n",
+                    code, qToUtf8(failedId).data(), qToUtf8(failedUrl).data(), qToUtf8(msg).data());
+            SharedStatusBar::instance()->showMessageTyped(
+                qFromUtf8("播放失败，正在尝试换源…"), StatusInfo, 5000);
+            qxv::VideoProvider* p = m_curProv;
+            p->resolvePlaybackFallback(failedId, failedUrl, 1,
+                [this, failedId, failedUrl, gen, idx](const qxv::Result& r,
+                                                      const qxv::PlayResult& pr) {
+                    if (m_gridGen != gen || m_curPlayId != failedId) {
+                        fprintf(stderr, "[QLVOTUBE][playback] fallback ignored (stale) id=%s\n",
+                                qToUtf8(failedId).data());
+                        return;
+                    }
+                    VideoUiEvent* ev = new VideoUiEvent(VideoUiEvent::Status);
+                    ev->gen = gen;
+                    ev->page = idx;
+                    ev->chipKey = failedId;
+                    if (r.code != qxv::Err::Ok || pr.streams.isEmpty()) {
+                        fprintf(stderr, "[QLVOTUBE][playback] fallback failed: code=%d msg=%s orig=%s\n",
+                                (int)r.code, qToUtf8(r.message).data(), qToUtf8(failedUrl).data());
+                        ev->text = qFromUtf8("|fallback_err|") + QString::number((int)r.code)
+                                   + qFromUtf8("|") + r.message
+                                   + qFromUtf8("|") + failedUrl;
+                        QApplication::postEvent(this, ev);
+                        return;
+                    }
+                    const qxv::Stream& st = pr.streams.first();
+                    fprintf(stderr, "[QLVOTUBE][playback] fallback success: new_url=%s\n",
+                            qToUtf8(st.url).data());
+                    ev->text = st.url;
+                    ev->referer = qMapValue(st.extra, qFromUtf8("referer"),
+                                            qMapValue(st.extra, qFromUtf8("Referer"),
+                                                      QVariant())).toString();
+                    ev->userAgent = qMapValue(st.extra, qFromUtf8("userAgent"),
+                                              qMapValue(st.extra, qFromUtf8("User-Agent"),
+                                                        QVariant())).toString();
+                    ev->proxy = qMapValue(st.extra, qFromUtf8("proxy"),
+                                          QVariant()).toString();
+                    ev->quality = st.quality;
+                    ev->requestedQuality =
+                        qMapValue(st.extra, qFromUtf8("requestedQuality"),
+                                  QVariant()).toString();
+                    ev->degraded =
+                        qMapValue(st.extra, qFromUtf8("degraded"), QVariant()).toBool();
+                    QApplication::postEvent(this, ev);
+                });
+            return;
+        }
+    }
     if (getenv("QLVOTUBE_DEBUG") != 0)
         qDebug("error stop: code=%d pos=%ld dur=%ld", code, pos, dur);
     stopForPlaybackError();   /* 加载阶段/未分类错误:停住,不自动跳 */
@@ -4100,6 +4174,22 @@ void MainWindow::customEvent(CustomEventBase* event)
             return;
         }
         if (e->kind == VideoUiEvent::Status) {
+            if (e->text.startsWith(qFromUtf8("|fallback_err|"))) {
+                m_playFallbackInFlight = false;
+                const QString marker = qFromUtf8("|fallback_err|");
+                const QString rest = e->text.mid(marker.length());
+                const int code = rest.section(QChar('|'), 0, 0).toInt();
+                const QString msg = rest.section(QChar('|'), 1);
+                const QString failedUrl = rest.section(QChar('|'), 2);
+                QString text = qFromUtf8("播放失败且换源失败");
+                const QString head = _(qToUtf8(qxv::i18nKeyFor((qxv::Err)code)).data());
+                if (!head.isEmpty()) text += qFromUtf8(" · ") + head;
+                if (!msg.isEmpty()) text += qFromUtf8(" · ") + msg;
+                if (!failedUrl.isEmpty()) text += qFromUtf8(" · 原地址:") + failedUrl;
+                SharedStatusBar::instance()->showMessageTyped(text, StatusError, 8000);
+                stopForPlaybackError();
+                return;
+            }
             if (e->text.startsWith(qFromUtf8("|err|"))) {
                 const QString rest = e->text.mid(5);
                 const int code = rest.section(QChar('|'), 0, 0).toInt();
@@ -4156,6 +4246,9 @@ void MainWindow::customEvent(CustomEventBase* event)
             m_curQuality = e->quality;              /* M7 */
             m_curRequested = e->requestedQuality;
             m_curDegraded = e->degraded;
+            m_curPlayUrl = e->text;
+            m_curPlayId = e->chipKey;
+            m_playFallbackInFlight = false;
             tryPlayTrack(t);
             switchToPlayerView(true);
             if (m_curDegraded && !m_curRequested.isEmpty()) {

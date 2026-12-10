@@ -301,6 +301,10 @@ private:
     QString m_curRequested;       /* M7:请求档位 */
     bool m_curDegraded;           /* M7 */
     QString m_curWebUrl;          /* M7:当前视频网页地址 */
+    QString m_curPlayUrl;         /* 当前已解析播放流URL(用于播放失败换源) */
+    QString m_curPlayId;          /* 当前播放视频id(用于播放失败换源) */
+    QString m_playFallbackTriedKey; /* 已尝试换源的 key(id|url),防循环 */
+    bool m_playFallbackInFlight;  /* 播放期换源进行中 */
     QMap<QString, QString> m_videoTitles;  /* 点播时补标题(不额外请求 detail) */
     int m_gridGen;                         /* 代际:切源/切分类/新请求自增 */
     QString m_catLoadSite;                 /* 分类加载标识所属站点(切源即换) */

@@ -6,6 +6,7 @@
 #include "xiaohongshu/xiaohongshuprovider.h"
 #include "netflix/netflixprovider.h"
 #include "retv/retvprovider.h"
+#include "maccms/maccmsprovider.h"
 
 namespace qxv {
 
@@ -18,6 +19,7 @@ QList36<VideoProvider*> createProviders() {
     l.append(new XiaohongshuProvider());
     l.append(new NetflixProvider());
     l.append(new RetvProvider());
+    l.append(new MaccmsProvider());
     return l;
 }
 

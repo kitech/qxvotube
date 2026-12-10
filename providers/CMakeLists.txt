@@ -49,6 +49,7 @@ add_library(qxvproviders STATIC
     netflix/netflixprovider.cpp
     netflix/netflix_data.cpp
     retv/retvprovider.cpp
+    maccms/maccmsprovider.cpp
     youtube/yt_parse.cpp
     common/hgcenc/spade.cpp
     common/hgcenc/mp4box.cpp

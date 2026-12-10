@@ -104,6 +104,16 @@ public:
         resolve(id, std::move(cb));
     }
 
+    // 播放阶段失败后的换源(已解析出的流 URL 打开/拉流失败时调用)。
+    // failedUrl:失败的流地址; attempt:第几次换源(从1开始)。
+    // 默认 Unsupported; provider 可按标题在其他可用源重试并返回可播流。
+    virtual void resolvePlaybackFallback(const QString& id, const QString& failedUrl,
+                                         int attempt, ResolveCb cb) {
+        Q_UNUSED(id); Q_UNUSED(failedUrl); Q_UNUSED(attempt);
+        cb(Result::fail(Err::Unsupported, "resolvePlaybackFallback not implemented"),
+           PlayResult());
+    }
+
     // ── 互动(缺省 Unsupported,返回 Result 不静默) ──
     virtual void comments(const QString& id, const QString& cursor, CommentsCb cb) {
         Q_UNUSED(id); Q_UNUSED(cursor);
