@@ -4,6 +4,7 @@
 #include "userinfopanel.h"
 #include "translator.h"
 #include "tvlist.h"
+#include "config.h"
 
 #include <qglobal.h>
 #include <qpainter.h>
@@ -183,6 +184,13 @@ SideNav::SideNav(QWidget* parent)
     m_search = new SearchLineEdit(this);
     connect(m_search, SIGNAL(triggered(const QString&)),
             this, SLOT(onSearchSubmitted(const QString&)));
+    connect(m_search, SIGNAL(historyCleared()),
+            this, SLOT(onSearchHistoryCleared()));
+    {
+        const QString raw = Config::value(qFromUtf8("search.history"));
+        if (!raw.isEmpty())
+            m_search->setHistory(qStrSplit(raw, qFromUtf8("\n"), true));
+    }
     m_scrollBar = new LimeScrollBar(Qt::Vertical, this);
     m_scrollBar->hide();
     connect(m_scrollBar, SIGNAL(valueChanged(int)), this, SLOT(onNavScroll(int)));
@@ -230,6 +238,9 @@ void SideNav::onSearchSubmitted(const QString& text)
     const QString kw = qTrim(text);
 #endif
     if (kw.isEmpty()) return;
+    m_search->addHistory(kw);
+    Config::setValue(qFromUtf8("search.history"),
+                     m_search->history().join(qFromUtf8("\n")));
 #if QT_VERSION >= 0x060000
     qDebug() << "search submitted:" << kw;
 #else
@@ -238,9 +249,15 @@ void SideNav::onSearchSubmitted(const QString& text)
     emit searchSubmitted(kw);
 }
 
-void SideNav::setVideoSites(const QStringList& ids)
+void SideNav::onSearchHistoryCleared()
+{
+    Config::setValue(qFromUtf8("search.history"), QString());
+}
+
+void SideNav::setVideoSites(const QStringList& ids, const QStringList& tips)
 {
     m_siteIds = ids;
+    m_siteTips = tips;
     if (!m_site || !m_siteLabel) return;
     const bool show = !ids.isEmpty();
     if (show) m_site->clear();
@@ -256,6 +273,7 @@ void SideNav::setVideoSites(const QStringList& ids)
     m_hasSite = show;
     if (show) { m_siteLabel->show(); m_site->show(); }
     else { m_siteLabel->hide(); m_site->hide(); }
+    if (show) updateSiteToolTip();
     resizeEvent(0);
     update();
     if (show) emit siteChanged(ids[0]);
@@ -273,6 +291,7 @@ void SideNav::onSiteChanged(int index)
     if (index < 0 || index >= m_siteIds.size()) return;
     m_siteComboActivated = true;
     m_lastSiteIndex = index;
+    updateSiteToolTip();
     const QString id = m_siteIds[index];
     if (getenv("QLVOTUBE_DEBUG") != 0)
 #if QT_VERSION >= 0x060000
@@ -281,6 +300,20 @@ void SideNav::onSiteChanged(int index)
         qDebug("sidenav: site index %d -> %s", index, qToUtf8(id).data());
 #endif
     emit siteChanged(id);
+}
+
+void SideNav::updateSiteToolTip()
+{
+    if (!m_site) return;
+    const int i = comboIndex(m_site);
+    const QString tip = (i >= 0 && i < m_siteTips.size())
+                            ? m_siteTips[i] : QString();
+#ifdef QT3_BUILD
+    if (tip.isEmpty()) QToolTip::remove(m_site);
+    else qSetToolTip(m_site, tip);
+#else
+    qSetToolTip(m_site, tip);
+#endif
 }
 
 bool SideNav::eventFilter(QObject* o, QEvent* e)
@@ -360,6 +393,7 @@ void SideNav::retranslateUi()
         const int ni = cur < 0 ? 0 : cur;
         comboSetIndex(m_site, ni);
         m_lastSiteIndex = ni; /* 重建显示名不触发切换 */
+        updateSiteToolTip();
     }
     relayout();
     update();

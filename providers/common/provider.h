@@ -74,6 +74,8 @@ public:
     virtual QString id() const = 0;
     /* 最近一次请求 URL(tooltip/诊断用); 缺省无。 */
     virtual QString lastRequestUrl() const { return QString(); }
+    /* 站点是否提供音视频分离流(下载需分别取视频/音频再合流)。 */
+    virtual bool supportsSeparateAv() const { return false; }
 
     // ── 发现(游客即可) ──
     virtual void search(const QString& kw, int page, SearchCb) = 0;

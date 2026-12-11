@@ -1524,9 +1524,13 @@ void MainWindow::setupVideoProviders()
     }
     m_proxyCfg = pc;   /* 供网络电视频道 mustProxy 解析(env > 设置页,同 provider) */
     QStringList ids;
+    QStringList siteTips;
     for (int i = 0; i < m_providers.size(); ++i) {
         m_providers[i]->setProxy(pc);
         ids.append(m_providers[i]->id());
+        siteTips.append(m_providers[i]->supportsSeparateAv()
+                            ? qFromUtf8("音频视频分开下载：是")
+                            : qFromUtf8("音频视频分开下载：否"));
     }
     applyBilibiliCredentials(Config::value(qFromUtf8("bilibili.cookie")));
     applyRetvCredentials();
@@ -1538,7 +1542,7 @@ void MainWindow::setupVideoProviders()
         qDebug("providers: %d sources (%s)", int(m_providers.size()),
                qToUtf8(ids.join(qFromUtf8(","))).data());
 #endif
-    sideNav->setVideoSites(ids);   /* 触发一次 siteChanged(第一个源) */
+    sideNav->setVideoSites(ids, siteTips);   /* 触发一次 siteChanged(第一个源) */
 }
 
 void MainWindow::applyBilibiliCredentials(const QString& cookie)

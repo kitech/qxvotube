@@ -55,7 +55,8 @@ public:
 
     /* 视频站点（用户区下、搜索框上）。ids 为空 → 整行隐藏（Qt3/Qt4 stub）。
      * 显示名走 i18n "site.<id>"；缺译回退 id 原文。 */
-    void setVideoSites(const QStringList& ids);
+    void setVideoSites(const QStringList& ids,
+                       const QStringList& tips = QStringList());
     QString currentSiteId() const;
 
     /* 视频源动态分类(左侧栏;首个「推荐」= 空 key) */
@@ -85,6 +86,7 @@ public slots:
     void onSiteChanged(int index);
     void onSearchSubmitted(const QString& text);
     void onSiteMaybeReselect();
+    void onSearchHistoryCleared();
 
 signals:
     void playlistSelected(int playlistId);
@@ -137,6 +139,7 @@ private:
     };
     bool isSelected(const NavItem& it) const;
     void relayout();
+    void updateSiteToolTip();
     void applyScrollBar();
     int itemAt(const QPoint& p) const;
     bool canScroll() const { return m_contentH > height() - 4; }
@@ -147,6 +150,7 @@ private:
     QLabel* m_siteLabel;      /* "视频站点" */
     QComboBox* m_site;
     QStringList m_siteIds;    /* 索引 → provider id（不按文本匹配） */
+    QStringList m_siteTips;   /* 索引 → 站点能力 tooltip */
     bool m_hasSite;           /* 显式标志:构造期 isVisible() 还不可靠 */
     bool m_siteComboActivated; /* activated 刚触发的去重标志 */
     int m_lastSiteIndex;      /* 最近一次发出的站点索引 */
