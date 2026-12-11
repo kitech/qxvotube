@@ -10,6 +10,11 @@
 #include <qevent.h>
 #include <qfontmetrics.h>
 #if QT_VERSION >= 0x040000
+#include <QTimer>
+#else
+#include <qtimer.h>
+#endif
+#if QT_VERSION >= 0x040000
 #include <QDebug>
 #endif
 #include <qcombobox.h>
@@ -157,11 +162,10 @@ void comboAdd(QComboBox* c, const QString& text)
 
 SideNav::SideNav(QWidget* parent)
     : QWidget(parent), m_search(0), m_user(0), m_siteLabel(0), m_site(0),
-      m_hasSite(false),
-      m_scrollBar(0), m_scroll(0), m_contentH(0), m_current(-1), m_hover(-1),
-      m_videoCatsLoading(false)   /* 按声明顺序置末尾 */
+      m_hasSite(false), m_siteComboActivated(false), m_lastSiteIndex(-1),
+      m_scrollBar(0), m_scroll(0), m_contentH(0), m_hover(-1),
+      m_videoCatsLoading(false)
 {
-    m_favSelected = false;
     setMouseTracking(true);
     setMinimumWidth(170);
     setMaximumWidth(280);
@@ -175,6 +179,7 @@ SideNav::SideNav(QWidget* parent)
     m_siteLabel->hide();
     m_site->hide();
     connect(m_site, SIGNAL(activated(int)), this, SLOT(onSiteChanged(int)));
+    m_site->installEventFilter(this);
     m_search = new SearchLineEdit(this);
     connect(m_search, SIGNAL(triggered(const QString&)),
             this, SLOT(onSearchSubmitted(const QString&)));
@@ -182,6 +187,32 @@ SideNav::SideNav(QWidget* parent)
     m_scrollBar->hide();
     connect(m_scrollBar, SIGNAL(valueChanged(int)), this, SLOT(onNavScroll(int)));
     retranslateUi();
+}
+
+bool SideNav::sameSelection(const NavSelection& a, const NavSelection& b)
+{
+    return a.kind == b.kind && a.id == b.id && a.key == b.key;
+}
+
+void SideNav::setSelection(const NavSelection& sel)
+{
+    if (sameSelection(m_sel, sel)) return;
+    m_sel = sel;
+    update();
+}
+
+void SideNav::clearSelection()
+{
+    NavSelection none;
+    setSelection(none);
+}
+
+void SideNav::emitCurrentSite()
+{
+    if (!m_site || m_siteIds.isEmpty()) return;
+    const int i = comboIndex(m_site);
+    if (i >= 0 && i < m_siteIds.size())
+        emit siteChanged(m_siteIds[i]);
 }
 
 void SideNav::setVideoCategoriesLoading(bool on)
@@ -220,6 +251,8 @@ void SideNav::setVideoSites(const QStringList& ids)
         comboAdd(m_site, label);
     }
     comboSetIndex(m_site, 0);
+    m_lastSiteIndex = show ? 0 : -1;
+    m_siteComboActivated = false;
     m_hasSite = show;
     if (show) { m_siteLabel->show(); m_site->show(); }
     else { m_siteLabel->hide(); m_site->hide(); }
@@ -238,6 +271,8 @@ QString SideNav::currentSiteId() const
 void SideNav::onSiteChanged(int index)
 {
     if (index < 0 || index >= m_siteIds.size()) return;
+    m_siteComboActivated = true;
+    m_lastSiteIndex = index;
     const QString id = m_siteIds[index];
     if (getenv("QLVOTUBE_DEBUG") != 0)
 #if QT_VERSION >= 0x060000
@@ -246,6 +281,28 @@ void SideNav::onSiteChanged(int index)
         qDebug("sidenav: site index %d -> %s", index, qToUtf8(id).data());
 #endif
     emit siteChanged(id);
+}
+
+bool SideNav::eventFilter(QObject* o, QEvent* e)
+{
+    if (o == m_site && e != 0 && e->type() == QEvent::MouseButtonRelease) {
+        /* activated 对同项重选可能不触发;延后检查补发(避免与 activated 双触发) */
+        QTimer::singleShot(0, this, SLOT(onSiteMaybeReselect()));
+    }
+    return QWidget::eventFilter(o, e);
+}
+
+void SideNav::onSiteMaybeReselect()
+{
+    if (m_siteComboActivated) {
+        m_siteComboActivated = false; /* 正常 activated 已处理,清标志 */
+        return;
+    }
+    if (!m_site || m_siteIds.isEmpty()) return;
+    const int i = comboIndex(m_site);
+    if (i < 0 || i >= m_siteIds.size()) return;
+    if (i != m_lastSiteIndex) return; /* 真正切换应由 activated 处理 */
+    emit siteChanged(m_siteIds[i]);
 }
 
 void SideNav::setUserLoggedIn(const QString& name, const QString& avatarSeed)
@@ -300,7 +357,9 @@ void SideNav::retranslateUi()
             if (label.isEmpty() || label == key) label = m_siteIds[i];
             comboAdd(m_site, label);
         }
-        comboSetIndex(m_site, cur < 0 ? 0 : cur);
+        const int ni = cur < 0 ? 0 : cur;
+        comboSetIndex(m_site, ni);
+        m_lastSiteIndex = ni; /* 重建显示名不触发切换 */
     }
     relayout();
     update();
@@ -315,16 +374,21 @@ void SideNav::setLibrary(const std::vector<Playlist>& lib)
 
 void SideNav::setCurrentPlaylist(int playlistId)
 {
-    m_current = playlistId;
-    m_currentCat = QString();
-    update();
+    NavSelection s; s.kind = SelPlaylist; s.id = playlistId;
+    setSelection(s);
 }
 
 void SideNav::setCurrentCategory(const QString& key)
 {
-    m_currentCat = key;
-    m_current = -1;
-    update();
+    NavSelection s;
+    if (key == QString::fromUtf8(kHotViewKey)) {
+        s.kind = SelHot;
+        s.key = key;
+    } else {
+        s.kind = SelMusicCategory;
+        s.key = key;
+    }
+    setSelection(s);
 }
 
 void SideNav::setCategories(const QStringList& hot, const QStringList& groupNames,
@@ -344,7 +408,12 @@ void SideNav::setVideoCategories(const QStringList& names,
 {
     m_videoCatNames = names;
     m_videoCatKeys = keys;
-    m_curVideoCat = currentKey;
+    /* 同步选中态(不破坏非视频分类模式的选中) */
+    if (m_sel.kind == SelVideoCategory || !currentKey.isEmpty()) {
+        m_sel.kind = SelVideoCategory;
+        m_sel.id = -1;
+        m_sel.key = currentKey;
+    }
     relayout();
     update();
 }
@@ -353,26 +422,40 @@ void SideNav::clearVideoCategories()
 {
     m_videoCatNames.clear();
     m_videoCatKeys.clear();
-    m_curVideoCat = QString();
+    if (m_sel.kind == SelVideoCategory)
+        m_sel = NavSelection();
     relayout();
     update();
 }
 
 void SideNav::setCurrentVideoCategory(const QString& key)
 {
-    m_curVideoCat = key;
+    NavSelection s; s.kind = SelVideoCategory; s.key = key;
+    m_sel = s;
     update();
 }
 
 void SideNav::setCurrentNetTvRegion(const QString& region)
 {
-    m_curNetTvRegion = region;
+    NavSelection s;
+    if (!region.isEmpty()) { s.kind = SelNetTvRegion; s.key = region; }
+    m_sel = s;
     update();
 }
 
 void SideNav::setFavoritesSelected(bool on)
 {
-    m_favSelected = on;
+    NavSelection s;
+    if (on) s.kind = SelFavorites;
+    m_sel = s;
+    update();
+}
+
+void SideNav::setCurrentLocalDir(const QString& path)
+{
+    NavSelection s;
+    if (!path.isEmpty()) { s.kind = SelLocalDir; s.key = path; }
+    m_sel = s;
     update();
 }
 
@@ -619,6 +702,20 @@ void SideNav::wheelEvent(QWheelEvent* e)
     }
 }
 
+bool SideNav::isSelected(const NavItem& it) const
+{
+    switch (it.kind) {
+    case NavPlaylist:      return m_sel.kind == SelPlaylist && m_sel.id == it.id;
+    case NavCategory:      return m_sel.kind == SelMusicCategory && m_sel.key == it.cat;
+    case NavHotPlaylists:  return m_sel.kind == SelHot;
+    case NavVideoCategory: return m_sel.kind == SelVideoCategory && m_sel.key == it.cat;
+    case NavNetTvRegion:   return m_sel.kind == SelNetTvRegion && m_sel.key == it.cat;
+    case NavLocalDir:      return m_sel.kind == SelLocalDir && m_sel.key == it.cat;
+    case NavFavorites:     return m_sel.kind == SelFavorites;
+    default:               return false;
+    }
+}
+
 void SideNav::paintEvent(QPaintEvent*)
 {
     const StyleParams::Palette& pal = muiPalette();
@@ -657,21 +754,7 @@ void SideNav::paintEvent(QPaintEvent*)
                            QString::number(it.count));
             continue;
         }
-        bool selected = false;
-        if (it.kind == NavPlaylist)
-            selected = (m_current == it.id);
-        else if (it.kind == NavCategory)
-            selected = (!m_currentCat.isEmpty() && m_currentCat == it.cat);
-        else if (it.kind == NavHotPlaylists)
-            selected = (!m_currentCat.isEmpty() && m_currentCat == QString::fromUtf8(kHotViewKey));
-        else if (it.kind == NavVideoCategory)
-            selected = (m_curVideoCat == it.cat);
-        else if (it.kind == NavNetTvRegion)
-            selected = (!m_curNetTvRegion.isEmpty() && m_curNetTvRegion == it.cat);
-        else if (it.kind == NavLocalDir)
-            selected = (!m_curLocalDir.isEmpty() && m_curLocalDir == it.cat);
-        else if (it.kind == NavFavorites)
-            selected = m_favSelected;
+        const bool selected = isSelected(it);
         bool hovered = ((int)i == m_hover);
         if (hovered)
             p.fillRect(r, pal.hoverBg);
@@ -710,40 +793,27 @@ void SideNav::mousePressEvent(QMouseEvent* e)
 
     if (it.kind == NavHeader) return;
     if (it.kind == NavPlaylist) {
-        m_current = it.id;
-        m_currentCat = QString();
-        m_curLocalDir = QString();
-        m_favSelected = false;
+        NavSelection s; s.kind = SelPlaylist; s.id = it.id;
+        setSelection(s);
         emit playlistSelected(it.id);
-        update();
         return;
     }
     if (it.kind == NavCategory) {
-        m_currentCat = it.cat;
-        m_current = -1;
-        m_curLocalDir = QString();
-        m_favSelected = false;
+        NavSelection s; s.kind = SelMusicCategory; s.key = it.cat;
+        setSelection(s);
         emit categorySelected(it.cat);
-        update();
         return;
     }
     if (it.kind == NavVideoCategory) {
-        m_curVideoCat = it.cat;
-        m_current = -1;
-        m_currentCat = QString();
-        m_curLocalDir = QString();
-        m_favSelected = false;
-        emit videoCategorySelected(it.cat);
-        update();
+        NavSelection s; s.kind = SelVideoCategory; s.key = it.cat;
+        setSelection(s);
+        emit videoCategorySelected(it.cat); /* MainWindow 负责必要时切回站点浏览 */
         return;
     }
     if (it.kind == NavHotPlaylists) {
-        m_currentCat = QString::fromUtf8(kHotViewKey);
-        m_current = -1;
-        m_curLocalDir = QString();
-        m_favSelected = false;
-        update();
-        emit categorySelected(QString::fromUtf8(kHotViewKey));
+        NavSelection s; s.kind = SelHot; s.key = QString::fromUtf8(kHotViewKey);
+        setSelection(s);
+        emit categorySelected(s.key);
         return;
     }
     if (it.kind == NavRank) {
@@ -755,14 +825,9 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         return;
     }
     if (it.kind == NavFavorites) {
-        m_favSelected = true;
-        m_current = -1;
-        m_currentCat = QString();
-        m_curVideoCat = QString();
-        m_curLocalDir = QString();
-        m_curNetTvRegion = QString();
+        NavSelection s; s.kind = SelFavorites;
+        setSelection(s);
         emit favoritesRequested();
-        update();
         return;
     }
     if (it.kind == NavLocalVideo) {
@@ -770,14 +835,9 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         return;
     }
     if (it.kind == NavLocalDir) {
-        m_curLocalDir = it.cat;
-        m_favSelected = false;
-        m_current = -1;
-        m_currentCat = QString();
-        m_curVideoCat = QString();
-        m_curNetTvRegion = QString();
+        NavSelection s; s.kind = SelLocalDir; s.key = it.cat;
+        setSelection(s);
         emit localDirSelected(it.cat);
-        update();
         return;
     }
     if (it.kind == NavSiteLive) {
@@ -785,14 +845,9 @@ void SideNav::mousePressEvent(QMouseEvent* e)
         return;
     }
     if (it.kind == NavNetTvRegion) {
-        m_curNetTvRegion = it.cat;
-        m_favSelected = false;
-        m_current = -1;
-        m_currentCat = QString();
-        m_curVideoCat = QString();
-        m_curLocalDir = QString();
+        NavSelection s; s.kind = SelNetTvRegion; s.key = it.cat;
+        setSelection(s);
         emit netTvRegionSelected(it.cat);
-        update();
         return;
     }
 }
@@ -881,11 +936,5 @@ void SideNav::setLocalVideoDirs(const std::vector<LocalVideoDir>& dirs)
 {
     m_localDirs = dirs;
     relayout();
-    update();
-}
-
-void SideNav::setCurrentLocalDir(const QString& path)
-{
-    m_curLocalDir = path;
     update();
 }

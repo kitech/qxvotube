@@ -75,6 +75,8 @@ private slots:
     void onSettingsSaved(const SettingsChangedMap& changed);
     void onUserLoginPlaceholder();
     void onNavAction(int action);
+    void onPlaylistSelected(int playlistId);
+    void onMusicCategorySelected(const QString& cat);
     void onLocalDirSelected(const QString& path);
     void onLocalDirAddRequested();
     void onLocalDirRemoveRequested(const QString& path);
@@ -262,6 +264,20 @@ private:
     void loadFavorites();
     qxv::VideoProvider* providerById(const QString& id) const;
 
+    enum AppViewMode {
+        ModeSite = 0,    /* 站点视频浏览(含分类/搜索结果) */
+        ModeFavorites,
+        ModeLocalDir,
+        ModeNetTv,
+        ModeMusic        /* 本地歌单/音乐分类(现有 contentView 负责) */
+    };
+    void setViewMode(AppViewMode m);
+    void cancelSiteFeedRequests(); /* 仅取消在途站点请求,不清 m_curProv */
+    void enterSiteBrowseView();    /* 回到当前站点浏览,不切站点/不清分类缓存 */
+    void enterFavoritesView();
+    void enterLocalDirView(const QString& path);
+    void enterNetTvView(const QString& region);
+
     FramelessHelper* framelessHelper;
     CustomTitleBar* titleBar;
     SystemTrayIcon* tray;
@@ -279,6 +295,7 @@ private:
     /* 视频源网格状态 */
     QList36<qxv::VideoProvider*> m_providers;
     qxv::VideoProvider* m_curProv;
+    AppViewMode m_viewMode;
     qxv::ProxyConfig m_proxyCfg;           /* 供 tvlist 频道 mustProxy 解析 */
     QString m_netTvRegion;                 /* 当前网络电视地区 key(空=非电视分类) */
     /* 评论窗口状态 */

@@ -462,6 +462,7 @@ MainWindow::MainWindow(QWidget* parent)
     , m_videoRenderer(0)
     , m_eqDialog(0)
     , m_curProv(0)
+    , m_viewMode(ModeSite)
     , m_commentDlg(0)
     , m_commentProv(0)
     , m_subDlg(0)
@@ -644,7 +645,9 @@ void MainWindow::buildCentralWidget()
     contentView->setLibrary(m_library);
 
     QObject::connect(sideNav, SIGNAL(playlistSelected(int)),
-                     contentView, SLOT(showPlaylist(int)));
+                     this, SLOT(onPlaylistSelected(int)));
+    QObject::connect(sideNav, SIGNAL(categorySelected(const QString&)),
+                     this, SLOT(onMusicCategorySelected(const QString&)));
     QObject::connect(contentView, SIGNAL(trackActivated(int, int)),
                      this, SLOT(onTrackActivated(int, int)));
     QObject::connect(sideNav, SIGNAL(siteChanged(const QString&)),
@@ -1590,21 +1593,40 @@ static QString cxResolveQuality(const QString& cfg)
 
 void MainWindow::onSiteChanged(const QString& providerId)
 {
-    m_curProv = 0;
+    /* 唯一允许切换站点身份的入口 */
+    qxv::VideoProvider* nextProv = 0;
+    for (int i = 0; i < m_providers.size(); ++i)
+        if (m_providers[i]->id() == providerId) {
+            nextProv = m_providers[i];
+            break;
+        }
+    if (!nextProv) return;
+
+    /* 同站点重选:恢复站点浏览视图(不清分类缓存/不重复换 provider) */
+    if (m_curProv == nextProv) {
+        enterSiteBrowseView();
+        if (contentView) contentView->showVideoGrid(m_gridSiteName);
+        if (contentView) contentView->setVideoGridLoading(true);
+        m_gridPage = 1;
+        m_gridHasMore = true;
+        m_gridLoading = false;
+        loadVideoPage(1);
+        return;
+    }
+
+    if (m_curProv) m_curProv->cancel();
+    m_curProv = nextProv;
+    setViewMode(ModeSite);
     m_netTvRegion = QString();          /* 离开网络电视,回到站点浏览 */
     m_curLocalDir = QString();
     m_localVideoFiles.clear();
-    m_favMode = false;
-    if (sideNav) sideNav->setFavoritesSelected(false);
-    sideNav->setCurrentNetTvRegion(QString());
+    ++m_localScanGen;
+    if (sideNav) {
+        sideNav->setFavoritesSelected(false);
+        sideNav->setCurrentNetTvRegion(QString());
+        sideNav->setCurrentLocalDir(QString());
+    }
     if (contentView) contentView->setPlayingVideoId(QString());
-
-    for (int i = 0; i < m_providers.size(); ++i)
-        if (m_providers[i]->id() == providerId) {
-            m_curProv = m_providers[i];
-            break;
-        }
-    if (!m_curProv) return;
     if (getenv("QLVOTUBE_DEBUG") != 0)
 #if QT_VERSION >= 0x060000
         qDebug() << "site ->" << providerId;
@@ -1612,11 +1634,11 @@ void MainWindow::onSiteChanged(const QString& providerId)
         qDebug("site -> %s", qToUtf8(providerId).data());
 #endif
 
-    m_curProv->cancel();
-    sideNav->clearVideoCategories();
+    /* 换站点才清分类缓存;非站点切换不得调用 clearVideoCategories() */
+    if (sideNav) sideNav->clearVideoCategories();
     m_catLoadSite = providerId;            /* 旧站点在途回调不再关当前 loading */
     m_catLoadPending = 2;                  /* categories() + categoriesRefresh() 各一次 */
-    sideNav->setVideoCategoriesLoading(true);
+    if (sideNav) sideNav->setVideoCategoriesLoading(true);
     m_videoTitles.clear();
     m_videoCards.clear();
     m_videoIds.clear();
@@ -1635,7 +1657,7 @@ void MainWindow::onSiteChanged(const QString& providerId)
     QString siteName = _(qToUtf8(siteKey).data());
     if (siteName.isEmpty() || siteName == siteKey) siteName = providerId;
     m_gridSiteName = siteName;         /* 视频列表页标题:站点部分 */
-    contentView->showVideoGrid(siteName);
+    if (contentView) contentView->showVideoGrid(siteName);
 
     qxv::VideoProvider* p = m_curProv;
     const int gen = m_gridGen;
@@ -1676,7 +1698,7 @@ void MainWindow::onSiteChanged(const QString& providerId)
 
 void MainWindow::loadVideoPage(int page)
 {
-    if (m_curProv == 0 && !m_curLocalDir.isEmpty()) {
+    if (m_viewMode == ModeLocalDir && !m_curLocalDir.isEmpty()) {
         if (m_gridLoading) return;
         m_gridLoading = true;
         if (contentView) contentView->setVideoGridLoading(true);
@@ -1688,7 +1710,7 @@ void MainWindow::loadVideoPage(int page)
         }
         return;
     }
-    if (!m_curProv || m_gridLoading) return;
+    if (m_viewMode != ModeSite || !m_curProv || m_gridLoading) return;
     m_gridLoading = true;
     contentView->setVideoGridLoading(true);
     qxv::VideoProvider* p = m_curProv;
@@ -1774,8 +1796,6 @@ void MainWindow::showVideoError(const QString& where, const QString& serverMsg,
 void MainWindow::onSearchSubmitted(const QString& kw)
 {
     if (!m_curProv) return;
-    m_favMode = false;
-    if (sideNav) sideNav->setFavoritesSelected(false);
     if (getenv("QLVOTUBE_DEBUG") != 0) {
 #if QT_VERSION >= 0x060000
         qDebug() << "search:" << kw << "on" << m_curProv->id();
@@ -1784,8 +1804,13 @@ void MainWindow::onSearchSubmitted(const QString& kw)
                qToUtf8(m_curProv->id()).data());
 #endif
     }
-    m_curProv->cancel();
-    ++m_gridGen;
+    /* 搜索也是站点浏览视图的一种:不换站点/不清分类缓存,但要切回 Site 模式 */
+    cancelSiteFeedRequests();
+    setViewMode(ModeSite);
+    m_netTvRegion = QString();
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
+    ++m_localScanGen;
     m_gridIsSearch = true;
     m_gridSearchKw = kw;
     m_gridChip = QString();
@@ -1795,10 +1820,16 @@ void MainWindow::onSearchSubmitted(const QString& kw)
     m_videoCards.clear();
     m_videoIds.clear();
     m_videoQueue.clear();
+    if (sideNav) {
+        sideNav->setFavoritesSelected(false);
+        sideNav->setCurrentNetTvRegion(QString());
+        sideNav->setCurrentLocalDir(QString());
+        sideNav->setCurrentVideoCategory(QString()); /* 搜索态不高亮分类 */
+    }
     if (contentView) contentView->setPlayingVideoId(QString());
     m_videoMode = false;
     m_videoIdx = -1;
-    contentView->showVideoGrid(_("content.search_result").arg(kw));
+    if (contentView) contentView->showVideoGrid(_("content.search_result").arg(kw));
     loadVideoPage(1);
 }
 
@@ -1818,12 +1849,16 @@ QString MainWindow::videoGridTitle() const
 
 void MainWindow::onVideoCategorySelected(const QString& key)
 {
-    if (!m_curProv) return;
-    m_curLocalDir = QString();
-    m_localVideoFiles.clear();
-    m_favMode = false;
-    if (sideNav) sideNav->setFavoritesSelected(false);
-    if (key == m_gridChip) {
+    if (!m_curProv) {
+        SharedStatusBar::instance()->showMessage(qFromUtf8("请先选择视频站点"), 2000);
+        return;
+    }
+    const bool wasSite = (m_viewMode == ModeSite);
+    /* 从收藏/本地/网络电视/音乐切回站点浏览,但不改变站点身份/不清分类缓存 */
+    if (!wasSite) {
+        enterSiteBrowseView();
+    }
+    if (wasSite && key == m_gridChip && !m_gridIsSearch) {
         /* 再点一次“首页推荐” = 换一换(其余分类保持原行为) */
         if (key == qFromUtf8("@rcmd"))
             onListRefresh();
@@ -1833,11 +1868,12 @@ void MainWindow::onVideoCategorySelected(const QString& key)
     m_gridPage = 1;
     m_gridHasMore = true;
     m_gridIsSearch = false;
-    ++m_gridGen;                       /* 作废旧分类在途响应 */
-    m_curProv->cancel();
-    sideNav->setCurrentVideoCategory(key);   /* 左栏高亮 */
-    if (contentView) contentView->setVideoGridTitle(videoGridTitle());
-    contentView->setVideoGridLoading(true);
+    cancelSiteFeedRequests();           /* 作废旧在途响应,不清 provider */
+    if (sideNav) sideNav->setCurrentVideoCategory(key);   /* 左栏高亮 */
+    if (contentView) {
+        contentView->setVideoGridTitle(videoGridTitle());
+        contentView->setVideoGridLoading(true);
+    }
     m_gridLoading = false;
     loadVideoPage(1);
 }
@@ -1847,16 +1883,23 @@ void MainWindow::onVideoCategorySelected(const QString& key)
  * 副标题(国家·分辨率·码流)拼进 VideoCard.author,封面进 VideoCard.cover,复用现有网格渲染。 */
 void MainWindow::onNetTvRegion(const QString& region)
 {
-    m_netTvRegion = region;
-    sideNav->setCurrentNetTvRegion(region);
+    enterNetTvView(region);
+}
 
-    /* 只清动态分类与网格状态,保留站点下拉 */
-    sideNav->clearVideoCategories();
-    if (m_curProv) { m_curProv->cancel(); m_curProv = 0; }
+void MainWindow::enterNetTvView(const QString& region)
+{
+    m_netTvRegion = region;
+
+    /* 不清站点身份/不清站点分类缓存;只切视图 */
+    cancelSiteFeedRequests();
+    setViewMode(ModeNetTv);
     m_curLocalDir = QString();
     m_localVideoFiles.clear();
-    m_favMode = false;
-    if (sideNav) sideNav->setFavoritesSelected(false);
+    ++m_localScanGen;
+    if (sideNav) {
+        /* 保留站点分类列表与当前分类上下文,避免回不去;高亮切到网络电视地区 */
+        sideNav->setCurrentNetTvRegion(region);
+    }
     if (contentView) contentView->setPlayingVideoId(QString());
     m_videoTitles.clear();
     m_videoCards.clear();
@@ -1864,14 +1907,11 @@ void MainWindow::onNetTvRegion(const QString& region)
     m_videoQueue.clear();
     m_videoIdx = -1;
     m_videoMode = false;
-    m_gridChip = QString();
-    m_chipList.clear();
     m_gridPage = 1;
     m_gridHasMore = false;
-    m_gridLoading = false;
     m_gridIsSearch = false;
     m_gridSearchKw = QString();
-    ++m_gridGen;                       /* 作废在途站点响应 */
+    /* cancelSiteFeedRequests() 已递增 m_gridGen */
 
     /* replaceVideoCards 不切 m_mode,必须先切到视频网格模式(同站点流程) */
     QString regionName = _(qToUtf8(tvlist::regionTitleKey(region)).data());
@@ -2471,14 +2511,45 @@ void MainWindow::onNavAction(int action)
     }
     if (action == 2) {
         loadLocalVideoDirs();
-        if (!m_localDirs.empty())
+        if (!m_localDirs.empty()) {
+            if (sideNav) sideNav->setCurrentLocalDir(m_localDirs[0].path);
             onLocalDirSelected(m_localDirs[0].path);
+        }
         return;
     }
     if (action == 3) {
         SharedStatusBar::instance()->showMessage(_("nav.site_live_coming"), 3000);
         return;
     }
+}
+
+void MainWindow::onPlaylistSelected(int playlistId)
+{
+    setViewMode(ModeMusic);
+    cancelSiteFeedRequests(); /* 不清站点身份 */
+    m_netTvRegion = QString();
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
+    ++m_localScanGen;
+    if (sideNav) {
+        sideNav->setCurrentPlaylist(playlistId); /* 统一选中态:歌单 */
+    }
+    if (contentView) contentView->showPlaylist(playlistId);
+}
+
+void MainWindow::onMusicCategorySelected(const QString& cat)
+{
+    setViewMode(ModeMusic);
+    cancelSiteFeedRequests(); /* 不清站点身份 */
+    m_netTvRegion = QString();
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
+    ++m_localScanGen;
+    if (sideNav) {
+        sideNav->setCurrentCategory(cat); /* 统一选中态:音乐分类/热门 */
+    }
+    /* 音乐分类内容页未接通:保持状态一致,不误清站点上下文 */
+    (void)cat;
 }
 
 void MainWindow::loadLocalVideoDirs()
@@ -2572,22 +2643,24 @@ void MainWindow::onLocalDirRemoveRequested(const QString& path)
 
 void MainWindow::onLocalDirSelected(const QString& path)
 {
+    enterLocalDirView(path);
+}
+
+void MainWindow::enterLocalDirView(const QString& path)
+{
     m_curLocalDir = path;
-    m_favMode = false;
-    if (sideNav) sideNav->setFavoritesSelected(false);
+    setViewMode(ModeLocalDir);
     m_netTvRegion = QString();
-    m_curProv = 0;
-    m_gridChip = QString();
-    m_chipList.clear();
-    m_gridIsSearch = false;
-    m_gridSearchKw = QString();
+    /* 不清站点身份(m_curProv),不清站点分类缓存/不清当前分类上下文 */
     m_gridPage = 1;
     m_gridHasMore = false;
-    m_gridLoading = false;
-    ++m_gridGen;
+    cancelSiteFeedRequests(); /* 不清站点身份 */
     ++m_localScanGen;
     m_localVideoFiles.clear();
-    if (sideNav) sideNav->setCurrentLocalDir(path);
+    if (sideNav) {
+        /* 保留分类列表,仅切换高亮到本地目录 */
+        sideNav->setCurrentLocalDir(path);
+    }
     QFileInfo fi(path);
     m_gridSiteName = fi.fileName().isEmpty() ? path : fi.fileName();
     if (contentView) {
@@ -3358,30 +3431,69 @@ void MainWindow::onRefreshBuffered()
                              info.maxBytes, info.bytesPerSec);
 }
 
-void MainWindow::onFavoritesRequested()
+void MainWindow::setViewMode(AppViewMode m)
 {
-    m_favMode = true;
-    m_curProv = 0;
+    m_viewMode = m;
+    m_favMode = (m == ModeFavorites);
+}
+
+void MainWindow::cancelSiteFeedRequests()
+{
+    /* 只取消在途请求,不清站点身份(m_curProv) */
+    if (m_curProv) m_curProv->cancel();
+    ++m_gridGen; /* 作废旧回调 */
+    m_gridLoading = false;
+}
+
+void MainWindow::enterSiteBrowseView()
+{
+    /* 切回当前站点浏览视图:不切站点,不清分类缓存 */
+    cancelSiteFeedRequests();
+    setViewMode(ModeSite);
+    m_netTvRegion = QString();
+    m_curLocalDir = QString();
+    m_localVideoFiles.clear();
+    m_gridIsSearch = false;
+    m_gridSearchKw = QString();
+    ++m_localScanGen;
+    if (m_curProv) {
+        const QString siteKey = QString::fromUtf8("site.") + m_curProv->id();
+        QString siteName = _(qToUtf8(siteKey).data());
+        if (siteName.isEmpty() || siteName == siteKey) siteName = m_curProv->id();
+        m_gridSiteName = siteName;
+    }
+    if (sideNav) {
+        sideNav->setFavoritesSelected(false);
+        sideNav->setCurrentNetTvRegion(QString());
+        sideNav->setCurrentLocalDir(QString());
+        /* 保留站点分类列表;仅同步当前高亮 */
+        sideNav->setCurrentVideoCategory(m_gridChip);
+    }
+}
+
+void MainWindow::enterFavoritesView()
+{
+    setViewMode(ModeFavorites);
+    cancelSiteFeedRequests(); /* 不清站点身份 */
     m_curLocalDir = QString();
     m_localVideoFiles.clear();
     m_netTvRegion = QString();
-    m_gridChip = QString();
-    m_chipList.clear();
-    m_gridIsSearch = false;
-    m_gridSearchKw = QString();
-    m_gridPage = 1;
-    m_gridHasMore = false;
-    m_gridLoading = false;
-    ++m_gridGen;
-    if (sideNav) sideNav->setVideoCategoriesLoading(false);
-    if (sideNav) sideNav->clearVideoCategories();
-    if (sideNav) sideNav->setCurrentNetTvRegion(QString());
-    if (sideNav) sideNav->setCurrentLocalDir(QString());
-    if (sideNav) sideNav->setCurrentVideoCategory(QString());
-    if (sideNav) sideNav->setFavoritesSelected(true);
+    ++m_localScanGen;
+    if (sideNav) {
+        /* 不清站点分类缓存/不清当前分类上下文;只切选中态 */
+        sideNav->setVideoCategoriesLoading(false);
+        sideNav->setCurrentNetTvRegion(QString());
+        sideNav->setCurrentLocalDir(QString());
+        sideNav->setFavoritesSelected(true);
+    }
     m_gridSiteName = qFromUtf8("我的收藏");
     if (contentView) contentView->showVideoGrid(m_gridSiteName);
     loadFavorites();
+}
+
+void MainWindow::onFavoritesRequested()
+{
+    enterFavoritesView();
 }
 
 void MainWindow::loadFavorites()
@@ -3427,12 +3539,12 @@ void MainWindow::onListRefresh()
     if (contentView == 0)
         return;
     if (contentView->isVideoGridMode()) {
-        if (m_favMode) {
+        if (m_viewMode == ModeFavorites) {
             loadFavorites();
             return;
         }
-        if (m_curProv == 0 && m_curLocalDir.isEmpty()) return;
-        if (m_curProv == 0 && !m_curLocalDir.isEmpty()) {
+        if (m_viewMode == ModeLocalDir) {
+            if (m_curLocalDir.isEmpty()) return;
             m_gridPage = 1;
             m_gridLoading = false;
             ++m_gridGen;
@@ -3440,6 +3552,12 @@ void MainWindow::onListRefresh()
             scanLocalVideoDirAsync(m_curLocalDir, 1, m_gridGen);
             return;
         }
+        if (m_viewMode == ModeNetTv) {
+            if (!m_netTvRegion.isEmpty())
+                enterNetTvView(m_netTvRegion);
+            return;
+        }
+        if (m_viewMode != ModeSite || !m_curProv) return;
         m_curProv->cancel();
         m_gridPage = 1;
         m_gridLoading = false;

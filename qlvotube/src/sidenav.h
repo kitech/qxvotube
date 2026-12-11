@@ -23,10 +23,27 @@ struct LocalVideoDir {
 class SideNav : public QWidget {
     Q_OBJECT
 public:
+    enum NavSelectionKind {
+        SelNone = 0,
+        SelPlaylist,
+        SelMusicCategory,
+        SelHot,
+        SelVideoCategory,
+        SelFavorites,
+        SelLocalDir,
+        SelNetTvRegion
+    };
+    struct NavSelection {
+        NavSelectionKind kind;
+        int id;
+        QString key;
+        NavSelection() : kind(SelNone), id(-1) {}
+    };
+
     explicit SideNav(QWidget* parent = 0);
     void setLibrary(const std::vector<Playlist>& lib);
-    void setCurrentPlaylist(int playlistId);
-    void setCurrentCategory(const QString& key);
+    void setCurrentPlaylist(int playlistId);      /* 兼容入口:内部走 setSelection */
+    void setCurrentCategory(const QString& key);   /* 兼容入口:内部走 setSelection */
     void retranslateUi();
 
     void setCategories(const QStringList& hot, const QStringList& groupNames,
@@ -45,22 +62,29 @@ public:
     void setVideoCategories(const QStringList& names, const QStringList& keys,
                             const QString& currentKey);
     void clearVideoCategories();
-    void setCurrentVideoCategory(const QString& key);
+    void setCurrentVideoCategory(const QString& key); /* 兼容入口 */
     /* 「视频分类」分组标题右侧的联网加载标识(静态省略号 …) */
     void setVideoCategoriesLoading(bool on);
 
     /* 网络电视地区子项(地区 key 来自 tvlist::regions)：切换当前高亮 */
-    void setCurrentNetTvRegion(const QString& region);
+    void setCurrentNetTvRegion(const QString& region); /* 兼容入口 */
 
     /* 本地视频目录子分类(默认目录 builtin=true 不可删除) */
     void setLocalVideoDirs(const std::vector<LocalVideoDir>& dirs);
-    void setCurrentLocalDir(const QString& path);
-    void setFavoritesSelected(bool on);
+    void setCurrentLocalDir(const QString& path);      /* 兼容入口 */
+    void setFavoritesSelected(bool on);                 /* 兼容入口 */
+
+    /* 统一选中状态(单一真源) */
+    void setSelection(const NavSelection& sel);
+    void clearSelection();
+    NavSelection selection() const { return m_sel; }
+    void emitCurrentSite();
 
 public slots:
     void onNavScroll(int v);
     void onSiteChanged(int index);
     void onSearchSubmitted(const QString& text);
+    void onSiteMaybeReselect();
 
 signals:
     void playlistSelected(int playlistId);
@@ -84,8 +108,10 @@ protected:
     void resizeEvent(QResizeEvent* e);
     void wheelEvent(QWheelEvent* e);
     void contextMenuEvent(QContextMenuEvent* e);
+    bool eventFilter(QObject* o, QEvent* e);
 
 private:
+    static bool sameSelection(const NavSelection& a, const NavSelection& b);
     enum NavKind {
         NavHeader,      /* 分组标题（不可点） */
         NavPlaylist,    /* 本地歌单（id = playlist id） */
@@ -109,6 +135,7 @@ private:
         int h;
         int count;      /* 右端灰字计数；<0 不绘制 */
     };
+    bool isSelected(const NavItem& it) const;
     void relayout();
     void applyScrollBar();
     int itemAt(const QPoint& p) const;
@@ -121,14 +148,15 @@ private:
     QComboBox* m_site;
     QStringList m_siteIds;    /* 索引 → provider id（不按文本匹配） */
     bool m_hasSite;           /* 显式标志:构造期 isVisible() 还不可靠 */
+    bool m_siteComboActivated; /* activated 刚触发的去重标志 */
+    int m_lastSiteIndex;      /* 最近一次发出的站点索引 */
     LimeScrollBar* m_scrollBar;
     int m_scroll;
     int m_contentH;
     std::vector<Playlist> m_lib;
     std::vector<NavItem> m_items;
-    int m_current;
+    NavSelection m_sel;
     int m_hover;
-    QString m_currentCat;   /* 当前分类 key（kHotViewKey=热门歌单视图） */
     QString m_navRecommend;
     QString m_navRank;
     QString m_navMine;
@@ -136,7 +164,6 @@ private:
     QString m_navSiteLive;
     QString m_navNetTv;      /* 网络电视分组标题 */
     QStringList m_netTvRegionNames;  /* 与 tvlist::regions() 顺序对应 */
-    QString m_curNetTvRegion;
     QString m_groupCreated;
     QString m_groupCollected;
     QString m_groupCategories;
@@ -147,12 +174,9 @@ private:
     QStringList m_videoCatNames;
     QStringList m_videoCatKeys;
     QString m_groupVideoCats;
-    QString m_curVideoCat;
     bool m_videoCatsLoading;      /* 分类网络请求进行中 → 标题右侧画 … */
     std::vector<LocalVideoDir> m_localDirs;
-    QString m_curLocalDir;
     QString m_toolTipText;
-    bool m_favSelected;
 };
 
 #endif // SIDENAV_H
