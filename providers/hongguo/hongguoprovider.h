@@ -23,6 +23,7 @@ public:
     ~HongguoProvider() override;   // 释放当前本地代理会话
 
     QString id() const override { return qFromUtf8("hongguo"); }
+    QString lastRequestUrl() const override { return m_net.lastUrl(); }
 
     void search(const QString& kw, int page, SearchCb cb) override;
     void homeFeed(int page, SearchCb cb) override;

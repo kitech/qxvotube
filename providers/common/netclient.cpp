@@ -171,6 +171,7 @@ void NetClient::dispatch(const NetRequest& req, int gen, const QString& key,
 }
 
 void NetClient::send(const NetRequest& req, Callback cb) {
+    m_lastUrl = req.url;
     // 限流配置只读一次 env(测试可直接调 RateLimiter::configure)
     static const bool cfgOnce = []() {
         const QString q = qenv("QXVOTUBE_QPS");
@@ -201,6 +202,11 @@ void NetClient::send(const NetRequest& req, Callback cb) {
         }
     }
     dispatch(req, gen, key, 1);
+}
+
+QString NetClient::lastUrl() const
+{
+    return m_lastUrl;
 }
 
 void NetClient::customEvent(CustomEventBase* e) {

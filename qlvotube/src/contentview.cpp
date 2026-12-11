@@ -557,11 +557,10 @@ void ContentView::resizeEvent(QResizeEvent* e)
 void ContentView::wheelEvent(QWheelEvent* e)
 {
     cancelTip();                 /* 滚轮滚动:旧锚点失效 */
-    m_scrollDelta += qWheelDeltaY(e);
-    int steps = m_scrollDelta / 120;
-    if (steps == 0) return;
-    m_scrollDelta -= steps * 120;
-    int newY = m_scrollY - steps * (m_rowH * 3);
+    if (!m_scrollBar) return;
+    const int px = m_scrollBar->wheelScrollPx(qWheelDeltaY(e), m_rowH, 3);
+    if (px == 0) return;
+    int newY = m_scrollY - px;
     int viewH = height() - m_headerH;
     int maxScroll = qMax(0, totalHeight() - viewH);
     m_scrollY = qBound(0, newY, maxScroll);
@@ -883,6 +882,25 @@ void ContentView::paintEvent(QPaintEvent*)
                 muiDrawRoundRect(p, br, 3, 3);
                 p.setPen(QColor(255, 255, 255));
                 p.drawText(br, Qt::AlignCenter, dur);
+            }
+        }
+
+        /* 首屏/切分类且无数据: 画骨架卡片,避免空白像卡住 */
+        if (m_loadingNow && m_videos.empty() && m_gridErr.isEmpty()) {
+            const int cardW = (width() - 40 - (cols - 1) * kCardGap) / cols;
+            const int coverH = cardW * 9 / 16;
+            const int step = gridCardH() + kCardGap;
+            p.setPen(Qt::NoPen);
+            p.setBrush(pal.hoverBg);
+            for (int r = 0; r < 2; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    const int x = 20 + c * (cardW + kCardGap);
+                    const int y = m_headerH + kFooterH + r * step - m_scrollY;
+                    if (y > height()) continue;
+                    p.drawRect(QRect(x, y, cardW, coverH));
+                    p.drawRect(QRect(x, y + coverH + 8, cardW * 3 / 4, 12));
+                    p.drawRect(QRect(x, y + coverH + 26, cardW / 2, 10));
+                }
             }
         }
 

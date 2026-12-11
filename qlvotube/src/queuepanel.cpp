@@ -138,11 +138,10 @@ void QueuePanel::onScroll(int v)
 void QueuePanel::wheelEvent(QWheelEvent* e)
 {
     cancelTip();                       /* 滚动后悬停行已变,立即收提示 */
-    m_scrollDelta += qWheelDeltaY(e);
-    int steps = m_scrollDelta / 120;
-    if (steps == 0) return;
-    m_scrollDelta -= steps * 120;
-    int newY = m_scrollY - steps * (44 * 3);
+    if (!m_scrollBar) return;
+    const int px = m_scrollBar->wheelScrollPx(qWheelDeltaY(e), 44, 3);
+    if (px == 0) return;
+    int newY = m_scrollY - px;
     int max = qMax(0, (int)m_queue.size() * 44 - qMax(0, height() - m_listTop));
     m_scrollY = qBound(0, newY, max);
     updateScrollBar();

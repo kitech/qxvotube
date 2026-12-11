@@ -25,6 +25,8 @@
 #include "userinfopanel.h"
 #include "videopane.h"
 #include "eqdialog.h"
+#include "LimeLoadingBar.h"
+#include "LimeLoadingManager.h"
 #include "providers/common/provider.h"
 #include "providers/common/errortext.h"
 #include "downloader.h"
@@ -470,6 +472,8 @@ MainWindow::MainWindow(QWidget* parent)
     , m_gridPage(1)
     , m_gridHasMore(false)
     , m_gridLoading(false)
+    , m_gridBusyToken(0)
+    , m_resolveToken(0)
     , m_gridGen(0)
     , m_gridIsSearch(false)
     , m_videoIdx(-1)
@@ -639,6 +643,12 @@ void MainWindow::buildCentralWidget()
     playerBar = new PlayerBar(central);
     lay->addWidget(playerBar, 0);
     setCentralWidget(central);
+
+    /* 网络/API 请求活动条:标题栏下沿(最顶部)、内容区上下、播放栏底部 */
+    LimeLoadingManager::instance()->addTarget(titleBar, LimeLoadingBar::Bottom);
+    LimeLoadingManager::instance()->addTarget(contentView,
+                                              LimeLoadingBar::TopAndBottom);
+    LimeLoadingManager::instance()->addTarget(playerBar, LimeLoadingBar::Bottom);
 
     m_library = buildTestLibrary();
     sideNav->setLibrary(m_library);
@@ -1609,7 +1619,7 @@ void MainWindow::onSiteChanged(const QString& providerId)
         if (contentView) contentView->setVideoGridLoading(true);
         m_gridPage = 1;
         m_gridHasMore = true;
-        m_gridLoading = false;
+        setGridLoading(false);
         loadVideoPage(1);
         return;
     }
@@ -1649,7 +1659,7 @@ void MainWindow::onSiteChanged(const QString& providerId)
     m_chipList.clear();
     m_gridPage = 1;
     m_gridHasMore = true;
-    m_gridLoading = false;
+    setGridLoading(false);
     m_gridIsSearch = false;
     m_gridSearchKw = QString();
     ++m_gridGen;                       /* 作废在途请求 */
@@ -1700,7 +1710,7 @@ void MainWindow::loadVideoPage(int page)
 {
     if (m_viewMode == ModeLocalDir && !m_curLocalDir.isEmpty()) {
         if (m_gridLoading) return;
-        m_gridLoading = true;
+        setGridLoading(true);
         if (contentView) contentView->setVideoGridLoading(true);
         if (page <= 1) {
             scanLocalVideoDirAsync(m_curLocalDir, 1, m_gridGen);
@@ -1711,7 +1721,7 @@ void MainWindow::loadVideoPage(int page)
         return;
     }
     if (m_viewMode != ModeSite || !m_curProv || m_gridLoading) return;
-    m_gridLoading = true;
+    setGridLoading(true);
     contentView->setVideoGridLoading(true);
     qxv::VideoProvider* p = m_curProv;
     const QString chip = m_gridChip;
@@ -1774,6 +1784,9 @@ void MainWindow::loadVideoPage(int page)
     };
     if (isSearch) p->search(kw, page, done);
     else p->categoryFeed(chip, page, done);
+    if (m_gridBusyToken != 0)
+        LimeLoadingManager::instance()->setItemUrl(
+            m_gridBusyToken, p->lastRequestUrl());
 }
 
 void MainWindow::showVideoError(const QString& where, const QString& serverMsg,
@@ -1816,7 +1829,7 @@ void MainWindow::onSearchSubmitted(const QString& kw)
     m_gridChip = QString();
     m_gridPage = 1;
     m_gridHasMore = true;
-    m_gridLoading = false;
+    setGridLoading(false);
     m_videoCards.clear();
     m_videoIds.clear();
     m_videoQueue.clear();
@@ -1874,7 +1887,7 @@ void MainWindow::onVideoCategorySelected(const QString& key)
         contentView->setVideoGridTitle(videoGridTitle());
         contentView->setVideoGridLoading(true);
     }
-    m_gridLoading = false;
+    setGridLoading(false);
     loadVideoPage(1);
 }
 
@@ -2158,6 +2171,7 @@ void MainWindow::playVideoAt(int index)
     const QString wantQ = cxResolveQuality(Config::value("video.quality"));
     auto onResolved = [this, index](const qxv::Result& r,
                                     const qxv::PlayResult& pr) {
+        endResolveBusy();
         VideoUiEvent* ev = new VideoUiEvent(VideoUiEvent::Status);
         ev->gen = m_gridGen;
         ev->page = index;
@@ -2207,10 +2221,18 @@ void MainWindow::playVideoAt(int index)
         }
         QApplication::postEvent(this, ev);
     };
+    endResolveBusy();
+    QString busyTitle;
+    if (index >= 0 && index < (int)m_videoCards.size())
+        busyTitle = m_videoCards[index].title;
+    beginResolveBusy(qFromUtf8("解析播放地址：") + busyTitle);
     if (wantQ.isEmpty())
         p->resolve(id, onResolved);
     else
         p->resolveQuality(id, wantQ, onResolved);
+    if (m_resolveToken != 0)
+        LimeLoadingManager::instance()->setItemUrl(
+            m_resolveToken, p->lastRequestUrl());
 }
 
 void MainWindow::onTrackActivated(int playlistId, int trackIndex)
@@ -2419,7 +2441,7 @@ void MainWindow::onSettingsSaved(const SettingsChangedMap& changed)
         if (m_curProv != 0 && m_curProv->id() == qFromUtf8("bilibili")
             && m_gridChip == qFromUtf8("@dynamic")) {
             m_gridPage = 1;
-            m_gridLoading = false;
+            setGridLoading(false);
             loadVideoPage(1);            /* 登录态变化:刷新当前动态 */
         }
     }
@@ -2430,7 +2452,7 @@ void MainWindow::onSettingsSaved(const SettingsChangedMap& changed)
         if (m_curProv != 0 && m_curProv->id() == qFromUtf8("retv")) {
             m_curProv->cancel();
             m_gridPage = 1;
-            m_gridLoading = false;
+            setGridLoading(false);
             loadVideoPage(1);
         }
     }
@@ -2668,6 +2690,7 @@ void MainWindow::enterLocalDirView(const QString& path)
         contentView->replaceVideoCards(std::vector<VideoCard>(), false);
         contentView->setVideoGridLoading(true);
     }
+    setGridLoading(true);
     scanLocalVideoDirAsync(path, 1, m_gridGen);
 }
 
@@ -3442,7 +3465,65 @@ void MainWindow::cancelSiteFeedRequests()
     /* 只取消在途请求,不清站点身份(m_curProv) */
     if (m_curProv) m_curProv->cancel();
     ++m_gridGen; /* 作废旧回调 */
-    m_gridLoading = false;
+    setGridLoading(false);
+    endResolveBusy();   /* 解析在途被取消时也要收顶条,防计数泄漏 */
+}
+
+/* —— 全局“请求进行中”顶条 ——
+ * 仅给慢网可见反馈;计数成对增减,200ms 延迟显示避免快请求闪烁。 */
+int MainWindow::beginBusy(const QString& label)
+{
+    return LimeLoadingManager::instance()->begin(label);
+}
+
+void MainWindow::endBusy(int token)
+{
+    if (token != 0) LimeLoadingManager::instance()->end(token);
+}
+
+void MainWindow::beginResolveBusy(const QString& label)
+{
+    if (m_resolveToken != 0) return;
+    m_resolveToken = beginBusy(label);
+}
+
+void MainWindow::endResolveBusy()
+{
+    if (m_resolveToken == 0) return;
+    endBusy(m_resolveToken);
+    m_resolveToken = 0;
+}
+
+void MainWindow::setGridLoading(bool on)
+{
+    if (on == m_gridLoading) return;
+    m_gridLoading = on;
+    if (on) {
+        m_gridBusyToken = beginBusy(gridBusyLabel());
+    } else {
+        endBusy(m_gridBusyToken);
+        m_gridBusyToken = 0;
+    }
+}
+
+QString MainWindow::gridBusyLabel() const
+{
+    if (m_viewMode == ModeFavorites)
+        return qFromUtf8("加载收藏列表");
+    if (m_viewMode == ModeLocalDir) {
+        const QString dir = m_curLocalDir.isEmpty() ? m_gridSiteName
+                                                    : m_curLocalDir;
+        return qFromUtf8("扫描本地目录：") + dir;
+    }
+    if (m_viewMode == ModeNetTv)
+        return qFromUtf8("加载网络电视：") + m_netTvRegion;
+    if (m_gridIsSearch)
+        return qFromUtf8("搜索「") + m_gridSearchKw + qFromUtf8("」· 第")
+               + QString::number(m_gridPage) + qFromUtf8("页");
+    if (m_curProv != 0)
+        return qFromUtf8("加载 ") + videoGridTitle() + qFromUtf8(" · 第")
+               + QString::number(m_gridPage) + qFromUtf8("页");
+    return qFromUtf8("加载视频列表");
 }
 
 void MainWindow::enterSiteBrowseView()
@@ -3546,8 +3627,9 @@ void MainWindow::onListRefresh()
         if (m_viewMode == ModeLocalDir) {
             if (m_curLocalDir.isEmpty()) return;
             m_gridPage = 1;
-            m_gridLoading = false;
+            setGridLoading(false);
             ++m_gridGen;
+            setGridLoading(true);
             contentView->setVideoGridLoading(true);
             scanLocalVideoDirAsync(m_curLocalDir, 1, m_gridGen);
             return;
@@ -3560,7 +3642,7 @@ void MainWindow::onListRefresh()
         if (m_viewMode != ModeSite || !m_curProv) return;
         m_curProv->cancel();
         m_gridPage = 1;
-        m_gridLoading = false;
+        setGridLoading(false);
         ++m_gridGen;                      /* 作废旧在途响应 */
         contentView->setVideoGridLoading(true);
         if (m_gridChip == qFromUtf8("@rcmd"))
@@ -4165,7 +4247,7 @@ void MainWindow::customEvent(CustomEventBase* event)
         }
         m_gridHasMore = e->hasMore;
         m_gridPage = e->page + 1;
-        m_gridLoading = false;
+        setGridLoading(false);
         if (e->total == 0 && contentView)
             contentView->setVideoGridError(qFromUtf8("该目录没有匹配的视频文件"));
         return;
@@ -4302,7 +4384,7 @@ void MainWindow::customEvent(CustomEventBase* event)
             sideNav->setVideoCategories(names, keys, m_gridChip);
             if (contentView) contentView->setVideoGridTitle(videoGridTitle());
             m_gridPage = 1;
-            m_gridLoading = false;
+            setGridLoading(false);
             loadVideoPage(1);
             return;
         }
@@ -4315,7 +4397,7 @@ void MainWindow::customEvent(CustomEventBase* event)
                 const QString msg = rest.section(QChar('|'), 1);
                 if (e->page <= 1 && contentView)
                     contentView->clearVideoCards();   /* 首屏错误:清旧卡片,错误 footer 回到顶部 */
-                m_gridLoading = false;
+                setGridLoading(false);
                 showVideoError(site + qFromUtf8(" p")
                                    + QString::number(e->page), msg,
                                (qxv::Err)code);
@@ -4349,7 +4431,7 @@ void MainWindow::customEvent(CustomEventBase* event)
             m_gridHasMore = e->hasMore;
             m_gridPage = e->page + 1;
             if (contentView && e->page > 0) contentView->setVideoGridPage(e->page);
-            m_gridLoading = false;
+            setGridLoading(false);
             return;
         }
         if (e->kind == VideoUiEvent::Status) {

@@ -47,6 +47,7 @@ public:
     void setCookieJar(CookieJar* jar);          // 所有权留在调用方(可共享)
     void send(const NetRequest& req, Callback cb);   // 立即返回;回调在发起线程
     void cancel();                              // 本客户端在途结果作废
+    QString lastUrl() const;                    // 最近一次 send() 的 URL
 
     static QString cookieHeaderFrom(const NetResponse& r);
 
@@ -56,6 +57,7 @@ protected:
 private:
     void dispatch(const NetRequest& req, int gen, const QString& key, int attempt);
     std::shared_ptr<Impl> d;
+    QString m_lastUrl;
 };
 
 } // namespace qxv

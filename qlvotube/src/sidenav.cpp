@@ -681,14 +681,11 @@ void SideNav::resizeEvent(QResizeEvent* e)
 
 void SideNav::wheelEvent(QWheelEvent* e)
 {
-    if (!canScroll()) return;
-    int dy = qWheelDeltaY(e);
-    int steps = dy / 120;
-    if (steps == 0 && dy != 0) steps = (dy > 0) ? 1 : -1;   /* 高精度触摸板 */
-    if (steps == 0) return;
-    int delta = steps > 0 ? -kItemH * 3 : kItemH * 3;
+    if (!canScroll() || !m_scrollBar) return;
+    const int px = m_scrollBar->wheelScrollPx(qWheelDeltaY(e), kItemH, 3);
+    if (px == 0) return;
     int max = m_contentH - (height() - 4);
-    int v = m_scroll + delta;
+    int v = m_scroll - px;
     if (v < 0) v = 0;
     if (v > max) v = max;
     if (v != m_scroll) {

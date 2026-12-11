@@ -33,7 +33,6 @@ class CXVideoEqDialog;
 class CommentDialog;
 class SubtitleDialog;
 class QSplitter;
-
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -151,6 +150,12 @@ private slots:
     void onSeekFlush();           // 150ms 合并到期:提交最终 seek
 
 private:
+    int  beginBusy(const QString& label);
+    void endBusy(int token);
+    void beginResolveBusy(const QString& label);
+    void endResolveBusy();
+    void setGridLoading(bool on);
+    QString gridBusyLabel() const;
     /* 快捷键(YouTube/MPV 惯例;搜索框聚焦时自动让行) */
     bool shortcutsDisabledByFocus() const;
     void seekBy(long deltaMs);
@@ -311,6 +316,8 @@ private:
     int m_gridPage;
     bool m_gridHasMore;
     bool m_gridLoading;
+    int m_gridBusyToken;   /* 列表请求 token */
+    int m_resolveToken;    /* 解析请求 token */
     QString m_gridChip;                    /* 当前分类 key(空=推荐) */
     QString m_gridSiteName;                /* 当前站点显示名(视频列表页标题用) */
     CxVideoInfo m_videoInfo;      /* M7:最近一次播放信息(详情弹窗) */

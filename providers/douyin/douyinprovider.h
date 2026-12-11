@@ -16,6 +16,7 @@ namespace qxv {
 class DouyinProvider : public VideoProvider {
 public:
     QString id() const override { return qFromUtf8("douyin"); }
+    QString lastRequestUrl() const override { return m_net.lastUrl(); }
 
     void search(const QString& kw, int page, SearchCb cb) override;
     void homeFeed(int page, SearchCb cb) override;

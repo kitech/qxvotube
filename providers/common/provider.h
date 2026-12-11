@@ -72,6 +72,8 @@ class VideoProvider {
 public:
     virtual ~VideoProvider() = default;
     virtual QString id() const = 0;
+    /* 最近一次请求 URL(tooltip/诊断用); 缺省无。 */
+    virtual QString lastRequestUrl() const { return QString(); }
 
     // ── 发现(游客即可) ──
     virtual void search(const QString& kw, int page, SearchCb) = 0;
