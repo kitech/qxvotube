@@ -2418,13 +2418,34 @@ void MainWindow::openSettings()
         "cache/image_max_mb", imgMb, _("settings.image_cache_label"),
         50, 5000, cpage);
     cpage->addLabeledControl(_("settings.image_cache_label"), imgItem->spinBox());
-    int vidMb = Config::value(qFromUtf8("cache.video_max_mb")).toInt();
+    /* 视频缓存: 开关/上限直接对应 VideoCache 运行时值; 按钮清空未被播放占用的条目 */
+    BoolConfigItem* vcacheOnItem = new BoolConfigItem(
+        "video_cache/enabled", VideoCache::instance()->enabled(),
+        _("settings.video_cache_enable"), cpage);
+    cpage->addLabeledControl(_("settings.video_cache_enable"),
+                             vcacheOnItem->checkBox());
+    int vidMb = (int)(VideoCache::instance()->maxBytes() / (1024 * 1024));
     if (vidMb <= 0) vidMb = 1000;
     IntConfigItem* vidItem = new IntConfigItem(
         "cache/video_max_mb", vidMb, _("settings.video_cache_label"),
         100, 20000, cpage);
     cpage->addLabeledControl(_("settings.video_cache_label"), vidItem->spinBox());
-    QLabel* chint = new QLabel(_("settings.cache_hint"), cpage);
+    QPushButton* clearBtn = new QPushButton(_("settings.video_cache_clear"), cpage);
+    cpage->addWidget(clearBtn);
+    QObject::connect(clearBtn, SIGNAL(clicked()), this, SLOT(onClearVideoCache()));
+    const qint64 usedMb = VideoCache::instance()->usedBytes() / (1024 * 1024);
+    qint64 vcHits = 0;
+    qint64 vcMisses = 0;
+    qint64 vcHitBytes = 0;
+    VideoCache::instance()->stats(&vcHits, &vcMisses, &vcHitBytes);
+    QLabel* chint = new QLabel(_("settings.cache_hint") + qFromUtf8(" [")
+                               + QString::number((qint64)usedMb) + qFromUtf8(" / ")
+                               + QString::number(vidMb) + qFromUtf8(" MB] ")
+                               + qFromUtf8("命中 ") + QString::number((qint64)vcHits)
+                               + qFromUtf8("/回源 ") + QString::number((qint64)vcMisses)
+                               + qFromUtf8(" (")
+                               + QString::number((qint64)(vcHitBytes / (1024 * 1024)))
+                               + qFromUtf8(" MB)"), cpage);
 #if QT_VERSION >= 0x040000
     chint->setWordWrap(true);
 #else
@@ -2435,6 +2456,7 @@ void MainWindow::openSettings()
     dlg->addCategory(_("settings.cache_tab"), cpage);
     dlg->registerConfigItem(imgItem);
     dlg->registerConfigItem(vidItem);
+    dlg->registerConfigItem(vcacheOnItem);
 
     /* —— 账号页:B站 Cookie(个人动态/高清等需要) —— */
     CategoryPage* apage = new CategoryPage(_("settings.account_tab"), dlg);
@@ -2481,6 +2503,15 @@ void MainWindow::openSettings()
     delete dlg;
 }
 
+void MainWindow::onClearVideoCache()
+{
+    const qint64 freed = VideoCache::instance()->clearAll();
+    SharedStatusBar::instance()->showMessage(
+        qFromUtf8("视频缓存已清空: ")
+            + QString::number((qint64)(freed / (1024 * 1024)))
+            + qFromUtf8(" MB"), 3000);
+}
+
 void MainWindow::onSettingsSaved(const SettingsChangedMap& changed)
 {
     if (changed.contains("bilibili/cookie")) {
@@ -2513,9 +2544,17 @@ void MainWindow::onSettingsSaved(const SettingsChangedMap& changed)
         filecache::requestTrim(filecache::coversDir(), thumbcache::imageLimitBytes());
     }
     if (changed.contains("cache/video_max_mb")) {
-        /* 视频缓存后续接入,本次仅持久化 */
-        Config::setValue("cache.video_max_mb",
-                         QString::number(changed["cache/video_max_mb"].toInt()));
+        const int mb = changed["cache/video_max_mb"].toInt();
+        /* 与 VideoCache 统一到同一配置键(字节) */
+        Config::setValue(qFromUtf8("video_cache.max_bytes"),
+                         QString::number((qint64)mb * 1024 * 1024));
+        VideoCache::instance()->setMaxBytes((qint64)mb * 1024 * 1024);
+    }
+    if (changed.contains("video_cache/enabled")) {
+        const bool on = changed["video_cache/enabled"].toBool();
+        Config::setValue(qFromUtf8("video_cache.enabled"),
+                         on ? qFromUtf8("1") : qFromUtf8("0"));
+        VideoCache::instance()->setEnabled(on);
     }
     if (changed.contains("ui/lang")) {
         QString code = langCodeForLabel(changed["ui/lang"].toString());
@@ -3440,6 +3479,9 @@ void MainWindow::onDownloadCurrent()
         const char* px = getenv("QXVOTUBE_PROXY");
         const QString proxy = px != 0 ? qFromUtf8(px) : QString();
         if (playerBar) playerBar->setDownloadState(0);
+        const QString dlQuality = stPick.quality;
+        /* HLS 下载成品是合流文件, 与 HLS 播放条目结构不兼容, 不导入缓存. */
+        const bool skipImport = qIndexOf(qToLower(url), qFromUtf8(".m3u8")) >= 0;
         const bool ok = m_dl->start(url, title, dur,
             [this](int pct) {
                 if (playerBar) playerBar->setDownloadState(pct);
@@ -3451,13 +3493,19 @@ void MainWindow::onDownloadCurrent()
                         qFromUtf8("下载中…"), 1200);
                 }
             },
-            [this](bool ok2, const QString& path, const QString& err) {
+            [this, id, pid, dlQuality, audioOnly, skipImport](
+                bool ok2, const QString& path, const QString& err) {
                 if (playerBar) playerBar->setDownloadState(ok2 ? 100 : -2);
                 if (ok2) {
+                    bool imported = false;
+                    if (!skipImport && !path.isEmpty())
+                        imported = VideoCache::instance()->importCompleted(
+                            pid, id, dlQuality, audioOnly, path);
                     const QString msg = err.isEmpty()
                         ? qFromUtf8("下载完成: %1").arg(path)
                         : qFromUtf8("下载完成: %1 (%2)").arg(path).arg(err);
-                    SharedStatusBar::instance()->showMessage(msg, 7000);
+                    SharedStatusBar::instance()->showMessage(
+                        imported ? msg + qFromUtf8(" [已入视频缓存]") : msg, 7000);
                 } else
                     SharedStatusBar::instance()->showMessageTyped(
                         qFromUtf8("下载失败: %1").arg(err), StatusError, 6000);

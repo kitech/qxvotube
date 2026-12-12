@@ -24,6 +24,8 @@ struct VideoCacheEntry {
     QString userAgent;
     QString proxy;
     int blockSize;
+    qint64 lastValidated;   /* 上次确认源内容有效的时间(ms), 用于 TTL */
+    QString prefix;         /* 磁盘文件名前缀(唯一, 防清洗碰撞) */
 };
 
 class VideoCache {
@@ -35,6 +37,14 @@ public:
     qint64 maxBytes() const;
     void setMaxBytes(qint64 v);
     qint64 usedBytes() const;
+    /* 命中统计: hits=本地命中次数, misses=回源次数, hitBytes=命中字节. */
+    void stats(qint64* hits, qint64* misses, qint64* hitBytes) const;
+    /* 清空未被播放占用的条目, 返回释放字节数(设置页按钮). */
+    qint64 clearAll();
+    /* 下载成品入缓存(命中优化): 完整文件导入为已完成条目. */
+    bool importCompleted(const QString& provider, const QString& videoId,
+                         const QString& quality, bool audioOnly,
+                         const QString& filePath);
 
     /* 启动代理(只读 index.meta,不扫描目录). */
     bool ensureStarted(const QString& dataDir);
@@ -62,6 +72,8 @@ private:
     QString makeKey(const QString& id, const QString& quality, bool audioOnly) const;
     QString sanitizeName(const QString& s) const;
     QString itemPrefix(const QString& id, const QString& quality, bool audioOnly) const;
+    QString prefixOf(const VideoCacheEntry& e) const;
+    QString uniquePrefixLocked(const QString& base) const;
     QString itemPath(const QString& prefix, const QString& ext) const;
     void loadIndex();
     void saveIndexLocked();
@@ -91,6 +103,12 @@ private:
                           const QString& cacheDir, const QString& prefix, bool headOnly);
     void serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEntry& entry,
                           const QString& cacheDir, const QString& prefix, bool headOnly);
+    void invalidateHlsVariant(const QString& cacheDir, const QString& prefix,
+                              int playlistId, const QString& entryKey);
+    bool serveHlsCachedFile(int fd, const QString& finalPath, const QString& mapPrefix,
+                            int idx, bool headOnly);
+    pthread_mutex_t* acquireSegLock(const QString& name);
+    void releaseSegLock(const QString& name, pthread_mutex_t* mu);
     bool fetchHlsToMemory(const VideoCacheEntry& e, const QString& url,
                           QByteArray* body, QString* effectiveUrl, QString* contentType);
 
@@ -106,7 +124,11 @@ private:
 
     bool m_enabled;
     qint64 m_maxBytes;
+    qint64 m_ttlMs;      /* 0 = 永不过期 */
     qint64 m_usedBytes;
+    qint64 m_hits;      /* 命中次数/字节, 回源次数(设置页展示) */
+    qint64 m_misses;
+    qint64 m_hitBytes;
     QString m_cacheDir;
     bool m_started;
     int m_listenFd;
@@ -126,6 +148,8 @@ private:
     QMap<QString, QString> m_tokenUrls;        /* token -> current origin url */
     QMap<QString, HlsSub> m_hlsSubs;          /* <prefix>/<rel> -> 子资源(内存) */
     QString m_hlsSalt;                        /* 进程内随机盐, 防本机枚举 */
+    QMap<QString, pthread_mutex_t*> m_segLocks; /* 分片路径 -> 下载互斥(去重) */
+    QMap<QString, int> m_segLockRefs;           /* 分片路径 -> 引用计数 */
     int m_nextToken;
 };
 

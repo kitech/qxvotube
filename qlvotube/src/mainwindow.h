@@ -72,6 +72,7 @@ private slots:
     void onTrackActivated(int playlistId, int trackIndex);
     void openSettings();
     void onSettingsSaved(const SettingsChangedMap& changed);
+    void onClearVideoCache();
     void onUserLoginPlaceholder();
     void onNavAction(int action);
     void onPlaylistSelected(int playlistId);
