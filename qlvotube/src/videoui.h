@@ -14,6 +14,7 @@
 
 struct VideoCardData {
     QString id, title, author, cover;
+    QString uid;           /* 作者 id(空=该源不提供作者页) */
     qint64 durationMs;
     qint64 playCount;
     qint64 replyCount;     /* 评论数(0=未知/该源未提供) */

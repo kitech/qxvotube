@@ -668,6 +668,10 @@ void MainWindow::buildCentralWidget()
     qApp->installEventFilter(this);   /* 全局快捷键(搜索框聚焦时让行) */
     QObject::connect(contentView, SIGNAL(videoActivated(const QString&)),
                      this, SLOT(onVideoActivated(const QString&)));
+    QObject::connect(contentView, SIGNAL(authorActivated(const QString&)),
+                     this, SLOT(onAuthorActivated(const QString&)));
+    QObject::connect(contentView, SIGNAL(backRequested()),
+                     this, SLOT(onUserBackRequested()));
     QObject::connect(contentView, SIGNAL(commentBadgeClicked(const QString&)),
                      this, SLOT(openComments(const QString&)));
     QObject::connect(contentView, SIGNAL(loadMoreRequested()),
@@ -1767,6 +1771,9 @@ void MainWindow::onSiteChanged(const QString& providerId)
 
 void MainWindow::loadVideoPage(int page)
 {
+    /* 普通列表加载即离开作者页(作者页走 loadUserPage). */
+    if (m_userMode && !m_gridChip.startsWith(qFromUtf8("@user:")))
+        m_userMode = false;
     if (m_viewMode == ModeLocalDir && !m_curLocalDir.isEmpty()) {
         if (m_gridLoading) return;
         setGridLoading(true);
@@ -1817,6 +1824,7 @@ void MainWindow::loadVideoPage(int page)
             d.id = items[i].id;
             d.title = items[i].title;
             d.author = items[i].author;
+            d.uid = items[i].uid;               /* 作者页入口 */
             d.cover = items[i].cover;
             d.durationMs = items[i].durationMs;
             d.publishMs = items[i].publishMs;   /* M7 */
@@ -1846,6 +1854,48 @@ void MainWindow::loadVideoPage(int page)
     if (m_gridBusyToken != 0)
         LimeLoadingManager::instance()->setItemUrl(
             m_gridBusyToken, p->lastRequestUrl());
+}
+
+/* 作者页: 复用视频网格; 请求走 provider->userVideos, 结果经同一 Page 事件回投. */
+void MainWindow::loadUserPage(int page)
+{
+    if (!m_curProv || m_userUid.isEmpty() || m_gridLoading) return;
+    setGridLoading(true);
+    if (contentView) contentView->setVideoGridLoading(true);
+    qxv::VideoProvider* p = m_curProv;
+    const QString uid = m_userUid;
+    const int gen = ++m_gridGen;   /* 最新请求胜出 */
+    p->userVideos(uid, page, [this, page, gen, uid](
+                        const qxv::Result& r,
+                        const QList36<qxv::VideoItem>& items, bool hasMore) {
+        VideoUiEvent* ev = new VideoUiEvent(VideoUiEvent::Page);
+        ev->gen = gen;
+        ev->page = page;
+        ev->chipKey = qFromUtf8("@user:") + uid;
+        ev->hasMore = hasMore;
+        ev->text = qFromUtf8("user");
+        if (r.code != qxv::Err::Ok) {
+            ev->text += qFromUtf8("|err|") + QString::number((int)r.code)
+                        + qFromUtf8("|") + r.message;
+            QApplication::postEvent(this, ev);
+            return;
+        }
+        for (int i = 0; i < items.size(); ++i) {
+            VideoCardData d;
+            d.id = items[i].id;
+            d.title = items[i].title;
+            d.author = items[i].author;
+            d.uid = items[i].uid;
+            d.cover = items[i].cover;
+            d.durationMs = items[i].durationMs;
+            d.publishMs = items[i].publishMs;
+            d.webUrl = items[i].webUrl;
+            d.playCount = items[i].stats.viewCount;
+            d.replyCount = items[i].stats.replyCount;
+            ev->cards.push_back(d);
+        }
+        QApplication::postEvent(this, ev);
+    });
 }
 
 void MainWindow::showVideoError(const QString& where, const QString& serverMsg,
@@ -2017,7 +2067,62 @@ void MainWindow::onGridLoadMore()
 {
     if (m_gridLoading || !m_gridHasMore) return;
     if (!m_curProv && m_curLocalDir.isEmpty()) return;
+    if (m_userMode) { loadUserPage(m_gridPage); return; }
     loadVideoPage(m_gridPage);
+}
+
+/* 作者页入口: 记录原分类/搜索, 切到作者网格. */
+void MainWindow::onAuthorActivated(const QString& uid)
+{
+    if (!m_curProv || uid.isEmpty()) return;
+    if (!m_curProv->supportsUserPage()) {
+        SharedStatusBar::instance()->showMessage(
+            qFromUtf8("该视频源不支持作者页"), 3000);
+        return;
+    }
+    m_userPrevChip = m_gridChip;
+    m_userPrevIsSearch = m_gridIsSearch;
+    m_userPrevKw = m_gridSearchKw;
+    m_userMode = true;
+    m_userUid = uid;
+    m_userName = uid;
+    for (size_t i = 0; i < m_videoCards.size(); ++i) {
+        if (m_videoCards[i].uid == uid && !m_videoCards[i].author.isEmpty()) {
+            m_userName = m_videoCards[i].author;
+            break;
+        }
+    }
+    m_gridIsSearch = false;
+    m_gridSearchKw = QString();
+    m_gridChip = qFromUtf8("@user:") + uid;
+    m_gridPage = 1;
+    m_gridHasMore = true;
+    if (sideNav) sideNav->setCurrentVideoCategory(QString());
+    if (contentView) contentView->showVideoGrid(qFromUtf8("作者: ") + m_userName);
+    qxv::VideoProvider* p = m_curProv;
+    p->userInfo(uid, [this, uid](const qxv::Result& r, const qxv::UserInfo& ui) {
+        if (r.code != qxv::Err::Ok || !m_userMode || m_userUid != uid) return;
+        if (!ui.name.isEmpty()) m_userName = ui.name;
+        QString title = qFromUtf8("作者: ") + m_userName;
+        if (ui.followers > 0)
+            title += qFromUtf8(" · 粉丝 ") + QString::number((qint64)ui.followers);
+        if (ui.videoCount > 0)
+            title += qFromUtf8(" · 投稿 ") + QString::number((qint64)ui.videoCount);
+        if (contentView) contentView->showVideoGrid(title);
+    });
+    loadUserPage(1);
+}
+
+void MainWindow::onUserBackRequested()
+{
+    if (!m_userMode) return;
+    m_userMode = false;
+    m_userUid = QString();
+    m_gridChip = m_userPrevChip;
+    m_gridIsSearch = m_userPrevIsSearch;
+    m_gridSearchKw = m_userPrevKw;
+    m_gridPage = 1;
+    loadVideoPage(1);
 }
 
 void MainWindow::onVideoActivated(const QString& id)
@@ -4625,6 +4730,7 @@ void MainWindow::customEvent(CustomEventBase* event)
                 c.id = e->cards[i].id;
                 c.title = e->cards[i].title;
                 c.author = e->cards[i].author;
+                c.uid = e->cards[i].uid;
                 c.cover = e->cards[i].cover;
                 c.durationMs = e->cards[i].durationMs;
                 c.playCount = e->cards[i].playCount;

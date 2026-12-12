@@ -93,6 +93,8 @@ private slots:
     void onAudioOnlyMenu();
     void onAudioOnlyToggled(bool on);
     void onVideoActivated(const QString& id);
+    void onAuthorActivated(const QString& uid);
+    void onUserBackRequested();
     void onVideoContextMenu(const QString& id, const QPoint& globalPos);  /* M7 */
     void openComments(const QString& id);
     void requestComments(const QString& cursor);
@@ -245,6 +247,7 @@ private:
 
     void setupVideoProviders();
     void loadVideoPage(int page);
+    void loadUserPage(int page);          /* 作者页(复用视频网格) */
     void playVideoAt(int index);
     void replayCurrent();        // 按当前模式重播视频/argv/曲目(从头)
     void enterVideoMode(int index);      /* 网格 → 播放队列 */
@@ -327,6 +330,13 @@ private:
     int m_resolveToken;    /* 解析请求 token */
     QString m_gridChip;                    /* 当前分类 key(空=推荐) */
     QString m_gridSiteName;                /* 当前站点显示名(视频列表页标题用) */
+    /* 作者页状态: 返回时恢复原分类/搜索 */
+    bool m_userMode = false;
+    QString m_userUid;
+    QString m_userName;
+    QString m_userPrevChip;
+    bool m_userPrevIsSearch = false;
+    QString m_userPrevKw;
     CxVideoInfo m_videoInfo;      /* M7:最近一次播放信息(详情弹窗) */
     QString m_curQuality;         /* M7:实际档位 */
     QString m_curRequested;       /* M7:请求档位 */

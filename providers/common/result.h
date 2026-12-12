@@ -45,6 +45,14 @@ struct PlayResult {
     VideoItem item;
 };
 
+/* 作者(UP 主/频道/用户)信息。统计为 0 表示该源未提供, UI 按 0 隐藏。 */
+struct UserInfo {
+    QString uid, name, avatar, sign;
+    qint64 followers = 0;   // 粉丝数(订阅数)
+    qint64 following = 0;   // 关注数
+    qint64 videoCount = 0;  // 投稿数
+};
+
 struct CommentItem {
     QString id, author, text;
     qint64 time = 0;        /* 发布时间(Unix 秒) */
@@ -104,6 +112,7 @@ using ResolveCb  = std::function<void(Result, const PlayResult&)>;
 using CommentsCb = std::function<void(Result, const QList36<CommentItem>&,
                                       const QString& nextCursor)>;
 using SubtitlesCb = std::function<void(Result, const QList36<SubtitleTrack>&)>;
+using UserInfoCb = std::function<void(Result, const UserInfo&)>;
 using ActionCb   = std::function<void(Result)>;
 
 } // namespace qxv

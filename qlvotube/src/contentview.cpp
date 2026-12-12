@@ -478,6 +478,23 @@ int ContentView::badgeAt(const QPoint& p) const
     return 0;
 }
 
+// 作者名命中区: 与 paint 的作者行(cr.y()+coverH+24)同一几何,
+// 宽度取作者文本宽度(不含后面的发布时间).
+QRect ContentView::authorRect(int i) const
+{
+    if (i < 0 || i >= (int)m_rows.size()) return QRect();
+    const Row& row = m_rows[i];
+    QRect cr = cardRect(i);
+    cr.moveTop(row.y - m_scrollY);
+    const VideoCard& c = m_videos[row.index];
+    if (c.uid.isEmpty() || c.author.isEmpty()) return QRect();
+    QFont sf = font();
+    sf.setPointSize(qMax(7, sf.pointSize() - 1));
+    QFontMetrics sfm(sf);
+    const int w = qMin(qFontWidth(sfm, c.author) + 4, cr.width());
+    return QRect(cr.x(), cr.y() + cr.width() * 9 / 16 + 24, w, 16);
+}
+
 void ContentView::contextMenuEvent(QContextMenuEvent* e)
 {
     if (m_mode != VideoGridMode)
@@ -958,6 +975,14 @@ void ContentView::mousePressEvent(QMouseEvent* e)
         }
     }
     if (m_mode == VideoGridMode) {
+        /* 作者名优先于整卡播放 */
+        for (int i = 0; i < (int)m_rows.size(); ++i) {
+            const QRect ar = authorRect(i);
+            if (ar.isValid() && ar.contains(e->pos())) {
+                emit authorActivated(m_videos[m_rows[i].index].uid);
+                return;
+            }
+        }
         if (!m_gridErr.isEmpty()) {
             QRect rr = retryRect();
             rr.moveTop(rr.top() - m_scrollY);   /* 与绘制同一 viewport 坐标 */

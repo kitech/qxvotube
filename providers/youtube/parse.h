@@ -25,6 +25,9 @@ QList36<CategoryItem> guideItems(cJSON* root);
 // lockupViewModel(Music,仅 LOCKUP_CONTENT_TYPE_VIDEO;playlist 条目跳过)
 QList36<VideoItem> browseItems(cJSON* root);
 
+// 频道页头部: 名称/头像/订阅数/投稿数(结构随改版变化, 缺失留空/0)
+void channelHeader(cJSON* root, UserInfo* out);
+
 // 续页游标:continuationCommand.token / nextContinuationData.continuation /
 // reloadContinuationData.continuation(任一,空=没有下一页)
 QString continuation(cJSON* root);

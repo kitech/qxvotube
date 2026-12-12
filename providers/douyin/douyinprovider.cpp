@@ -495,4 +495,76 @@ void DouyinProvider::resolveQuality(const QString& id, const QString& quality,
     });
 }
 
+// ── 作者页: 用户资料 + 作品列表(需签名; 失败显式 Err) ──────────
+void DouyinProvider::userInfo(const QString& uid, UserInfoCb cb) {
+    ensureTtwid([this, uid, cb]() {
+        const Fingerprint fp = Fingerprint::chromeWeb(qFromUtf8("zh-CN,zh;q=0.9"));
+        QUrlQuery q;
+        addDeviceParams(&q, fp);
+        q.addQueryItem(qFromUtf8("sec_user_id"), uid);
+        const QString base =
+            qFromUtf8("https://www.douyin.com/aweme/v1/web/user/profile/other/");
+        const NetRequest req = signedGet(base, q, fp, m_proxy, "user");
+        m_net.send(req, [cb, uid](const NetResponse& r) {
+            if (!r.ok()) {
+                cb(Result::fail(Err::Network, r.error.isEmpty()
+                       ? qFromUtf8("http %1").arg(r.status) : r.error), UserInfo());
+                return;
+            }
+            JRoot root(r.body);
+            if (!root.ok()) { cb(Result::fail(Err::Parse, "not json"), UserInfo()); return; }
+            const cJSON* u = jobj(root.p, "user");
+            if (!u) {
+                cb(Result::fail(Err::Parse, qFromUtf8("douyin: 无用户数据")), UserInfo());
+                return;
+            }
+            UserInfo ui;
+            ui.uid = uid;
+            ui.name = jstr(u, "nickname");
+            const cJSON* urls = jarr(jobj(u, "avatar_thumb"), "url_list");
+            const cJSON* u0 = jat(urls, 0);
+            if (u0 && cJSON_IsString(u0)) ui.avatar = qFromUtf8(u0->valuestring);
+            ui.sign = jstr(u, "signature");
+            ui.followers = jint(u, "follower_count");
+            ui.following = jint(u, "following_count");
+            ui.videoCount = jint(u, "aweme_count");
+            cb(Result::ok(), ui);
+        });
+    });
+}
+
+void DouyinProvider::userVideos(const QString& uid, int page, SearchCb cb) {
+    ensureTtwid([this, uid, page, cb]() {
+        if (page <= 1) m_userCursor = QString();
+        const Fingerprint fp = Fingerprint::chromeWeb(qFromUtf8("zh-CN,zh;q=0.9"));
+        QUrlQuery q;
+        addDeviceParams(&q, fp);
+        q.addQueryItem(qFromUtf8("sec_user_id"), uid);
+        q.addQueryItem(qFromUtf8("max_cursor"), m_userCursor);
+        q.addQueryItem(qFromUtf8("count"), qFromUtf8("18"));
+        const QString base =
+            qFromUtf8("https://www.douyin.com/aweme/v1/web/aweme/post/");
+        const NetRequest req = signedGet(base, q, fp, m_proxy, "user");
+        m_net.send(req, [this, cb](const NetResponse& r) {
+            if (!r.ok()) {
+                cb(Result::fail(Err::Network, r.error.isEmpty()
+                       ? qFromUtf8("http %1").arg(r.status) : r.error), {}, false);
+                return;
+            }
+            JRoot root(r.body);
+            if (!root.ok()) { cb(Result::fail(Err::Parse, "not json"), {}, false); return; }
+            m_userCursor = QString::number(jint(root.p, "max_cursor"));
+            const bool hasMore = jint(root.p, "has_more") != 0;
+            cJSON* list = jarr(root.p, "aweme_list");
+            QList36<VideoItem> items;
+            for (int i = 0; i < jsize(list); ++i) {
+                VideoItem vi;
+                douyin::parse::fillFromAweme(jat(list, i), &vi);
+                if (!vi.id.isEmpty()) items.append(vi);
+            }
+            cb(Result::ok(), items, hasMore);
+        });
+    });
+}
+
 } // namespace qxv

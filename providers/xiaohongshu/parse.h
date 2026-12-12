@@ -20,6 +20,10 @@ QList36<VideoItem> feedNotes(cJSON* root);
 // 用户页 /user/profile/<uid>:user.notes 是"tab 数组的数组"
 QList36<VideoItem> userNotes(cJSON* root);
 
+// 用户页 SSR 的作者信息(user.userPageData.basicInfo/interactions;
+// 字段随改版变化, 缺失返回空/0)
+UserInfo userInfo(cJSON* root);
+
 // 详情 /explore/<id>:note.noteDetailMap[?].note
 // 成功:vi + streams(视频笔记);图文笔记 → Err::Unsupported
 Result noteDetail(cJSON* root, const QString& noteId, VideoItem* vi,

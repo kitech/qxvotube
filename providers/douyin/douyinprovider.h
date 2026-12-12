@@ -32,6 +32,9 @@ public:
         cb(Result::fail(Err::Unsupported,
             qFromUtf8("抖音无公开字幕接口")), QList36<SubtitleTrack>());
     }
+    bool supportsUserPage() const override { return true; }
+    void userInfo(const QString& uid, UserInfoCb cb) override;
+    void userVideos(const QString& uid, int page, SearchCb cb) override;
 
     void setProxy(const ProxyConfig& p) override { m_proxy = p; }
     void setCredentials(const QVariantMap& c) override { m_cred = c; }
@@ -46,6 +49,7 @@ private:
     // detail 取数统一口:5 分钟单条缓存(detail→resolve 连击不重打)
     void fetchDetail(const QString& id,
                      std::function<void(const Result&, const QByteArray&)> cb);
+    QString m_userCursor;   // 用户作品分页游标(max_cursor)
 
     ProxyConfig m_proxy;
     QVariantMap m_cred;

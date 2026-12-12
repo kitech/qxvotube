@@ -64,7 +64,10 @@ void fillFromAweme(const cJSON* aw, VideoItem* vi) {
     vi->id = jstr(aw, "aweme_id");
     vi->title = jstr(aw, "desc");
     vi->publishMs = jint(aw, "create_time") * 1000;   // 秒 → ms
-    vi->author = jstr(jobj(aw, "author"), "nickname");
+    const cJSON* au = jobj(aw, "author");
+    vi->author = jstr(au, "nickname");
+    vi->uid = jstr(au, "sec_uid");      // 作者页入口(用户主页按 sec_uid 取)
+    if (vi->uid.isEmpty()) vi->uid = jstr(au, "uid");
     cJSON* video = jobj(aw, "video");
     if (video) {
         vi->durationMs = jint(video, "duration");     // 已是 ms

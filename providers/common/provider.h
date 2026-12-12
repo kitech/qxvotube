@@ -161,6 +161,15 @@ public:
         cb(Result::fail(Err::Unsupported, "verifyAuth not implemented"),
            QString());
     }
+
+    // ── 作者页(可选,追加在虚表末尾保持 ABI) ──
+    // supportsUserPage=true 时 UI 才把卡片作者名做成入口。
+    virtual bool supportsUserPage() const { return false; }
+    // 作者信息(昵称/头像/签名/粉丝/关注/投稿数); 缺省 Unsupported。
+    virtual void userInfo(const QString& uid, UserInfoCb cb) {
+        Q_UNUSED(uid);
+        cb(Result::fail(Err::Unsupported, "userInfo not implemented"), UserInfo());
+    }
 };
 
 // 注册表:平台 id → provider 实例(main/UI 层据此枚举源)

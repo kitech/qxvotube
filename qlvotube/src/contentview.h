@@ -12,6 +12,7 @@ class LimeScrollBar;
 /* 视频网格卡片(providers VideoItem 的 UI 投影;空字段 UI 侧不绘制) */
 struct VideoCard {
     QString id, title, author, cover;
+    QString uid;           /* 作者 id(空=无作者入口) */
     qint64 durationMs;
     qint64 playCount;
     qint64 replyCount;     /* 评论数(0=未知/该源未提供) */
@@ -84,6 +85,7 @@ signals:
     void refreshRequested();
     void backRequested();
     void videoActivated(const QString& id);
+    void authorActivated(const QString& uid);   /* 点作者名 → 作者页 */
     void videoContextMenu(const QString& id, const QPoint& globalPos);  /* M7 */
     void commentBadgeClicked(const QString& id);   /* 封面评论数徽标点击 → 评论窗口 */
 
@@ -110,6 +112,7 @@ private:
     void rebuildRows();
     void updateScrollBar();
     int rowAt(const QPoint& p) const;
+    QRect authorRect(int i) const;   /* 作者名命中区(与绘制同一几何) */
     int totalHeight() const;
     QRect playAllRect() const;
     QRect backRect() const;

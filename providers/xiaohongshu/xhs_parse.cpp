@@ -134,6 +134,41 @@ QList36<VideoItem> userNotes(cJSON* root) {
     return out;
 }
 
+// 计数文本("1.2万" / "1234")取数值前缀
+static qint64 countText(const QString& s) {
+    QString digits;
+    for (int i = 0; i < (int)s.length(); ++i) {
+        const QChar c = s[i];
+        if ((c >= QChar('0') && c <= QChar('9')) || c == QChar('.')) digits += c;
+        else if (!digits.isEmpty()) break;
+    }
+    if (digits.isEmpty()) return 0;
+    bool ok = false;
+    const double v = digits.toDouble(&ok);
+    if (!ok) return 0;
+    qint64 mult = 1;
+    if (qIndexOf(s, qFromUtf8("万")) >= 0) mult = 10000;
+    else if (qIndexOf(s, qFromUtf8("亿")) >= 0) mult = 100000000;
+    return (qint64)(v * (double)mult);
+}
+
+UserInfo userInfo(cJSON* root) {
+    UserInfo ui;
+    const cJSON* data = jobj(jobj(root, "user"), "userPageData");
+    const cJSON* basic = jobj(data, "basicInfo");
+    ui.name = jstr(basic, "nickname");
+    ui.avatar = jstr(basic, "image");
+    ui.sign = jstr(basic, "desc");
+    cJSON* inter = jarr(data, "interactions");
+    for (int i = 0; i < jsize(inter); ++i) {
+        const cJSON* it = jat(inter, i);
+        const QString type = jstr(it, "type");
+        if (type == qFromUtf8("fans")) ui.followers = countText(jstr(it, "count"));
+        else if (type == qFromUtf8("follows")) ui.following = countText(jstr(it, "count"));
+    }
+    return ui;
+}
+
 Result noteDetail(cJSON* root, const QString& noteId, VideoItem* viOut,
                   QList36<Stream>* streamsOut) {
     const cJSON* noteRoot = jobj(root, "note");

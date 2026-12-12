@@ -242,6 +242,78 @@ QList36<QString> playlistVideoIds(cJSON* n, int cap) {
     return out;
 }
 
+// ── 频道头部(结构随改版变化, 用递归查找兼容新旧 renderer) ──
+static cJSON* findKey(cJSON* node, const char* key, int depth) {
+    if (!node || depth > 24) return 0;
+    if (cJSON_IsObject(node)) {
+        for (cJSON* it = node->child; it; it = it->next) {
+            if (it->string && qFromUtf8(it->string) == qFromUtf8(key)) return it;
+            cJSON* r = findKey(it, key, depth + 1);
+            if (r) return r;
+        }
+    } else if (cJSON_IsArray(node)) {
+        for (cJSON* it = node->child; it; it = it->next) {
+            cJSON* r = findKey(it, key, depth + 1);
+            if (r) return r;
+        }
+    }
+    return 0;
+}
+
+// "1.2M subscribers" / "12万" → 数值(仅取近似值, 用于展示)
+static qint64 abbrevCount(const QString& s) {
+    QString digits;
+    for (int i = 0; i < (int)s.length(); ++i) {
+        const QChar c = s[i];
+        if ((c >= QChar('0') && c <= QChar('9')) || c == QChar('.')) digits += c;
+        else if (!digits.isEmpty()) break;
+    }
+    if (digits.isEmpty()) return 0;
+    bool ok = false;
+    const double v = digits.toDouble(&ok);
+    if (!ok) return 0;
+    qint64 mult = 1;
+    if (qIndexOf(s, qFromUtf8("K")) >= 0) mult = 1000;
+    else if (qIndexOf(s, qFromUtf8("M")) >= 0) mult = 1000000;
+    else if (qIndexOf(s, qFromUtf8("B")) >= 0) mult = 1000000000;
+    else if (qIndexOf(s, qFromUtf8("万")) >= 0) mult = 10000;
+    else if (qIndexOf(s, qFromUtf8("亿")) >= 0) mult = 100000000;
+    return (qint64)(v * (double)mult);
+}
+
+void channelHeader(cJSON* root, UserInfo* out) {
+    if (!root || !out) return;
+    cJSON* meta = findKey(root, "channelMetadataRenderer", 0);
+    if (meta) {
+        const QString t = jstr(meta, "title");
+        if (!t.isEmpty()) out->name = t;
+        cJSON* av = jobj(meta, "avatar");
+        cJSON* ths = jarr(av, "thumbnails");
+        cJSON* t0 = jat(ths, 0);
+        if (t0) out->avatar = jstr(t0, "url");
+    }
+    cJSON* subs = findKey(root, "subscriberCountText", 0);
+    if (subs) {
+        QString text = jstr(subs, "simpleText");
+        if (text.isEmpty()) {
+            cJSON* runs = jarr(subs, "runs");
+            for (int i = 0; i < jsize(runs); ++i)
+                text += jstr(jat(runs, i), "text");
+        }
+        out->followers = abbrevCount(text);
+    }
+    cJSON* vc = findKey(root, "videosCountText", 0);
+    if (vc) {
+        QString text = jstr(vc, "simpleText");
+        if (text.isEmpty()) {
+            cJSON* runs = jarr(vc, "runs");
+            for (int i = 0; i < jsize(runs); ++i)
+                text += jstr(jat(runs, i), "text");
+        }
+        out->videoCount = abbrevCount(text);
+    }
+}
+
 } // namespace parse
 } // namespace youtube
 } // namespace qxv

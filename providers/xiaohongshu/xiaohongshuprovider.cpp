@@ -822,6 +822,25 @@ void XiaohongshuProvider::userVideos(const QString& uid, int page, SearchCb cb) 
     });
 }
 
+// ── userInfo:用户页 SSR(与 userVideos 同一入口, 只取头部信息) ──
+void XiaohongshuProvider::userInfo(const QString& uid, UserInfoCb cb) {
+    fetchPage(qFromUtf8("/user/profile/%1").arg(uid),
+              [this, cb, uid](const Result& r, const QByteArray& body) {
+        if (r.code != Err::Ok) { cb(r, UserInfo()); return; }
+        JRoot root;
+        if (!xiaohongshu::ssr::extractInitialState(body, root)) {
+            onSoftBlock();
+            cb(authFail(Err::RateLimit, credContext(m_cred),
+                        qFromUtf8("xiaohongshu: 用户页无 SSR(风控)"), 200,
+                        QString(), qbaHead(body, 200)), UserInfo());
+            return;
+        }
+        UserInfo ui = xiaohongshu::parse::userInfo(root.p);
+        ui.uid = uid;
+        cb(Result::ok(), ui);
+    });
+}
+
 // ── comments:SSR 首屏(若有)───────────────────────────────────────
 void XiaohongshuProvider::comments(const QString& id, const QString& cursor,
                                    CommentsCb cb) {

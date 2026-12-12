@@ -32,6 +32,9 @@ public:
     void resolveQuality(const QString& id, const QString& quality,
                         ResolveCb cb) override;
     void subtitles(const QString& id, SubtitlesCb cb) override;
+    bool supportsUserPage() const override { return true; }
+    void userInfo(const QString& uid, UserInfoCb cb) override;
+    void userVideos(const QString& uid, int page, SearchCb cb) override;
 
     void setProxy(const ProxyConfig& p) override { m_proxy = p; }
     void setCredentials(const QVariantMap& c) override { m_cred = c; }

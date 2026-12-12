@@ -34,6 +34,9 @@ public:
         cb(Result::fail(Err::Unsupported,
             qFromUtf8("B站字幕需登录态,游客态不支持")), QList36<SubtitleTrack>());
     }
+    bool supportsUserPage() const override { return true; }
+    void userInfo(const QString& uid, UserInfoCb cb) override;
+    void userVideos(const QString& uid, int page, SearchCb cb) override;
 
     void setProxy(const ProxyConfig& p) override { m_proxy = p; }
     void setCredentials(const QVariantMap& c) override { m_cred = c; }
@@ -45,6 +48,8 @@ private:
                 std::function<void(const NetResponse&)> cb);
     void recommendFeed(int page, SearchCb cb);
     void dynamicFeed(int page, SearchCb cb);
+    // WBI 签名(用户空间接口必需): nav 取 key → mixin → 参数排序签名
+    void ensureWbi(std::function<void()> done);
     ProxyConfig m_proxy;
     QVariantMap m_cred;
     NetClient m_net;
@@ -54,6 +59,7 @@ private:
     int m_rcmdFresh = 0;        // 首页推荐“换一换”批次(fresh_idx)
     bool m_rcmdSeeded = false;  // 进程内首次请求是否已取随机起点
     bool m_warmTried = false;   // buvid3 预热是否已尝试(防止递归)
+    QString m_wbiMixinKey;     // WBI mixin key(nav 派生, 进程内缓存)
     streamcache::Cache m_cache;
 };
 

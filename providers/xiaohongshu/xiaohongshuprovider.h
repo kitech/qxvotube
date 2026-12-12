@@ -49,6 +49,8 @@ public:
             qFromUtf8("小红书无公开字幕接口")), QList36<SubtitleTrack>());
     }
     void userVideos(const QString& uid, int page, SearchCb cb) override;
+    bool supportsUserPage() const override { return true; }
+    void userInfo(const QString& uid, UserInfoCb cb) override;
     void comments(const QString& id, const QString& cursor, CommentsCb cb) override;
 
     void setProxy(const ProxyConfig& p) override { m_proxy = p; }
