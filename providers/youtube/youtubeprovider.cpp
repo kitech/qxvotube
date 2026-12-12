@@ -683,6 +683,16 @@ void YoutubeProvider::resolveDash(const QString& id, const QString& quality,
                qFromUtf8("youtube: 无 HLS master(%1)").arg(info.err)), {});
             return;
         }
+        /* 纯音频流(仅音频模式/音频下载用): yt-dlp adaptive 音频直链. */
+        QString audioUrl;
+        {
+            double bestAbr = -1;
+            for (int i = 0; i < info.formats.size(); ++i) {
+                const ytdlp::Format& f = info.formats[i];
+                if (!f.audioOnly() || !f.hasUrl()) continue;
+                if (f.abr > bestAbr) { bestAbr = f.abr; audioUrl = f.url; }
+            }
+        }
         // 拉主播放列表(经代理)→ 裁剪 → 交给本地服务,播放器按 HLS 播
         NetRequest pre;
         pre.url = info.hlsMaster;
@@ -693,7 +703,7 @@ void YoutubeProvider::resolveDash(const QString& id, const QString& quality,
         pre.autoCookie = false;
         pre.maxAttempts = 2;
         if (!m_jarInit) { m_net.setCookieJar(&m_jar); m_jarInit = true; }
-        m_net.send(pre, [this, id, quality, wantHeight, proxy, cb](
+        m_net.send(pre, [this, id, quality, wantHeight, proxy, cb, audioUrl](
                              const NetResponse& r) {
             if (!r.ok() || r.body.isEmpty()) {
                 cb(Result::fail(Err::Parse,
@@ -722,6 +732,21 @@ void YoutubeProvider::resolveDash(const QString& id, const QString& quality,
             st.extra.insert(qFromUtf8("requestedQuality"), quality);
             st.extra.insert(qFromUtf8("userAgent"), QString::fromUtf8(kClients[0].ua));
             pr.streams.append(st);
+            if (!audioUrl.isEmpty()) {
+                Stream sa;
+                sa.url = audioUrl;
+                sa.quality = qFromUtf8("%1P").arg(wantHeight);
+                sa.kind = qFromUtf8("audio");
+                sa.extra.insert(qFromUtf8("audioOnly"), true);
+                sa.extra.insert(qFromUtf8("referer"),
+                                qFromUtf8("https://www.youtube.com/"));
+                sa.extra.insert(qFromUtf8("userAgent"),
+                                QString::fromUtf8(kClients[0].ua));
+                sa.extra.insert(qFromUtf8("proxy"), proxy);
+                if (!quality.isEmpty())
+                    sa.extra.insert(qFromUtf8("requestedQuality"), quality);
+                pr.streams.append(sa);
+            }
             DBG_P(kMod, Info, "hls ready: <=%dp (master %d bytes -> %d bytes) %s",
                   wantHeight, r.body.size(), trimmed.size(),
                   qToUtf8(localUrl).data());
