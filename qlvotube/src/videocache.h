@@ -75,8 +75,11 @@ private:
     void setBlock(std::vector<unsigned char>& bits, int block);
 
     static void* serverThreadMain(void* arg);
+    static void* connThreadMain(void* arg);
     void serverLoop();
     void handleClient(int fd);
+    void beginConn();
+    void endConn();
     bool proxyOneRequest(int fd, const QString& token, const QString& rangeHeader,
                          bool headOnly);
     QString lookupOriginLocked(const QString& token, VideoCacheEntry& out, QString& keyOut);
@@ -92,6 +95,11 @@ private:
 
     pthread_t m_thread;
     pthread_mutex_t m_mu;
+
+    /* 每连接一线程: 播放器(HLS http_multiple)会并行开连接. */
+    pthread_mutex_t m_connMu;
+    pthread_cond_t m_connCond;
+    int m_activeConns;
 
     QMap<QString, VideoCacheEntry> m_entries; /* key=id|quality|av/ao */
     QMap<QString, QString> m_tokens;          /* token -> key */

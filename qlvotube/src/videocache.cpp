@@ -39,6 +39,13 @@ static char latin1Of(QChar c)
 #endif
 }
 
+/* Qt3 的 QString 引用计数非原子: 跨线程共享同一份隐式数据会竞态.
+ * UTF-8 往返得到不共享底层数据的独立副本, 出锁后只用副本. */
+static QString detachString(const QString& s)
+{
+    return QString::fromUtf8(qToUtf8(s));
+}
+
 #ifdef QT3_BUILD
 #define MAP_IT_DATA(it) (it).data()
 #else
@@ -224,9 +231,12 @@ static QString readLine(int fd)
 
 VideoCache::VideoCache()
     : m_enabled(true), m_maxBytes(2LL * 1024LL * 1024LL * 1024LL), m_usedBytes(0),
-      m_started(false), m_listenFd(-1), m_port(0), m_stop(false), m_nextToken(1)
+      m_started(false), m_listenFd(-1), m_port(0), m_stop(false), m_activeConns(0),
+      m_nextToken(1)
 {
     pthread_mutex_init(&m_mu, NULL);
+    pthread_mutex_init(&m_connMu, NULL);
+    pthread_cond_init(&m_connCond, NULL);
     const QString v = Config::value(qFromUtf8("video_cache.enabled"));
     if (!v.isEmpty() && (v == qFromUtf8("0") || qToLower(v) == qFromUtf8("false")))
         m_enabled = false;
@@ -242,6 +252,8 @@ VideoCache::~VideoCache()
 {
     stop();
     pthread_mutex_destroy(&m_mu);
+    pthread_mutex_destroy(&m_connMu);
+    pthread_cond_destroy(&m_connCond);
 }
 
 VideoCache* VideoCache::instance()
@@ -495,6 +507,8 @@ bool VideoCache::ensureStarted(const QString& dataDir)
     m_cacheDir = dataDir + qFromUtf8("/votube_video_cache");
     mkdirP(m_cacheDir);
     mkdirP(m_cacheDir + qFromUtf8("/tmp"));
+    /* 多线程使用 libcurl 前必须全局初始化一次. */
+    curl_global_init(CURL_GLOBAL_DEFAULT);
     /* 24h 前的半成品视为残留: 正常原子写瞬时完成. */
     cleanStaleParts(m_cacheDir, 24LL * 3600LL * 1000LL);
     cleanStaleParts(m_cacheDir + qFromUtf8("/tmp"), 24LL * 3600LL * 1000LL);
@@ -548,6 +562,17 @@ void VideoCache::stop()
     /* 先 shutdown 再 close: 仅 close 不会唤醒另一线程阻塞中的 accept(). */
     if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); ::close(fd); }
     pthread_join(m_thread, NULL);
+    /* 等待连接线程收尾(最多 5s): 避免析构时仍有线程在用成员. */
+    pthread_mutex_lock(&m_connMu);
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 5;
+        while (m_activeConns > 0) {
+            if (pthread_cond_timedwait(&m_connCond, &m_connMu, &ts) != 0) break;
+        }
+    }
+    pthread_mutex_unlock(&m_connMu);
     pthread_mutex_lock(&m_mu);
     m_started = false;
     saveIndexLocked();
@@ -636,13 +661,54 @@ QString VideoCache::lookupOriginLocked(const QString& token, VideoCacheEntry& ou
 {
     QMap<QString, QString>::Iterator it = m_tokens.find(token);
     if (it == m_tokens.end()) return QString();
-    keyOut = MAP_IT_DATA(it);
+    keyOut = detachString(MAP_IT_DATA(it));
     VideoCacheEntry* e = findEntryLocked(keyOut);
     if (!e) return QString();
     out = *e;
+    /* 出锁后由连接线程使用, 必须与索引里的数据彻底脱钩. */
+    out.id = detachString(out.id);
+    out.quality = detachString(out.quality);
+    out.provider = detachString(out.provider);
+    out.kind = detachString(out.kind);
+    out.lastUrl = detachString(out.lastUrl);
+    out.referer = detachString(out.referer);
+    out.userAgent = detachString(out.userAgent);
+    out.proxy = detachString(out.proxy);
     QMap<QString, QString>::Iterator it2 = m_tokenUrls.find(token);
-    if (it2 != m_tokenUrls.end()) return MAP_IT_DATA(it2);
-    return e->lastUrl;
+    if (it2 != m_tokenUrls.end()) return detachString(MAP_IT_DATA(it2));
+    return detachString(e->lastUrl);
+}
+
+void VideoCache::beginConn()
+{
+    pthread_mutex_lock(&m_connMu);
+    ++m_activeConns;
+    pthread_mutex_unlock(&m_connMu);
+}
+
+void VideoCache::endConn()
+{
+    pthread_mutex_lock(&m_connMu);
+    --m_activeConns;
+    pthread_cond_broadcast(&m_connCond);
+    pthread_mutex_unlock(&m_connMu);
+}
+
+struct ConnArg {
+    VideoCache* self;
+    int fd;
+};
+
+void* VideoCache::connThreadMain(void* arg)
+{
+    ConnArg* ca = (ConnArg*)arg;
+    VideoCache* self = ca->self;
+    const int fd = ca->fd;
+    delete ca;
+    self->handleClient(fd);
+    ::close(fd);
+    self->endConn();
+    return NULL;
 }
 
 void VideoCache::serverLoop()
@@ -655,8 +721,20 @@ void VideoCache::serverLoop()
             if (m_stop) break;
             continue;
         }
-        handleClient(fd);
-        ::close(fd);
+        /* 每连接一线程: 播放器(HLS http_multiple)会并行开连接, 单线程会互相阻塞. */
+        ConnArg* ca = new ConnArg;
+        ca->self = this;
+        ca->fd = fd;
+        pthread_t th;
+        beginConn();   /* 先计数再建线程: stop() 不会漏等刚创建的连接 */
+        if (pthread_create(&th, NULL, &VideoCache::connThreadMain, ca) == 0) {
+            pthread_detach(th);
+        } else {
+            endConn();
+            delete ca;
+            handleClient(fd);
+            ::close(fd);
+        }
     }
 }
 
@@ -861,7 +939,9 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     VideoCacheEntry e;
     QString key;
     QString origin;
+    QString cacheDir;
     pthread_mutex_lock(&m_mu);
+    cacheDir = detachString(m_cacheDir);
     origin = lookupOriginLocked(token, e, key);
     pthread_mutex_unlock(&m_mu);
     if (origin.isEmpty()) {
@@ -870,8 +950,8 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     }
 
     const QString prefix = itemPrefix(e.id, e.quality, e.audioOnly);
-    const QString datPath = itemPath(prefix, qFromUtf8(".dat"));
-    const QString mapPath = itemPath(prefix, qFromUtf8(".map"));
+    /* 线程内只用出锁前做好的独立副本, 不直接读 m_cacheDir. */
+    const QString datPath = cacheDir + qFromUtf8("/") + prefix + qFromUtf8(".dat");
     const int blockSize = e.blockSize > 0 ? e.blockSize : 1024 * 1024;
 
     /* try serve from cache when we know total size and range is fully cached */
