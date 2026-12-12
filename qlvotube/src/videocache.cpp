@@ -114,6 +114,31 @@ static bool fileExists(const QString& path)
     struct stat st; return ::stat(qToStd(path).c_str(), &st) == 0;
 }
 
+/* 清理超时残留的原子写临时文件(*.part), 包括 index.meta.part / *.map.part 等. */
+static void cleanStaleParts(const QString& dir, qint64 olderThanMs)
+{
+    DIR* d = ::opendir(qToStd(dir).c_str());
+    if (!d) return;
+    struct dirent* de;
+    const qint64 now = nowMs();
+    int removed = 0;
+    while ((de = ::readdir(d)) != NULL) {
+        const std::string name = de->d_name;
+        if (name.size() < 5 || name.compare(name.size() - 5, 5, ".part") != 0) continue;
+        const QString full = dir + qFromUtf8("/") + qFromUtf8(name.c_str());
+        struct stat st;
+        if (::stat(qToStd(full).c_str(), &st) != 0) continue;
+        if ((qint64)st.st_mtime * 1000 + olderThanMs < now) {
+            ::remove(qToStd(full).c_str());
+            ++removed;
+        }
+    }
+    ::closedir(d);
+    if (removed > 0)
+        fprintf(stderr, "[cache.video] cleaned %d stale part files in %s\n",
+                removed, qToStd(dir).c_str());
+}
+
 static qint64 parseI64Str(const QString& s, bool* ok)
 {
     const QByteArray b = qToUtf8(trimWs(s));
@@ -470,6 +495,9 @@ bool VideoCache::ensureStarted(const QString& dataDir)
     m_cacheDir = dataDir + qFromUtf8("/votube_video_cache");
     mkdirP(m_cacheDir);
     mkdirP(m_cacheDir + qFromUtf8("/tmp"));
+    /* 24h 前的半成品视为残留: 正常原子写瞬时完成. */
+    cleanStaleParts(m_cacheDir, 24LL * 3600LL * 1000LL);
+    cleanStaleParts(m_cacheDir + qFromUtf8("/tmp"), 24LL * 3600LL * 1000LL);
     loadIndex(); /* no scan */
     fprintf(stderr, "[cache.video] start dir=%s entries=%d used=%lld limit=%lld\n",
             qToStd(m_cacheDir).c_str(), (int)m_entries.size(),
@@ -731,6 +759,8 @@ struct StreamCtx {
     QString key;
     int blockSize;
     qint64 totalSize;
+    bool cacheable;
+    QString datPath;
 };
 
 static void sendRespHeaders(StreamCtx* s)
@@ -739,7 +769,18 @@ static void sendRespHeaders(StreamCtx* s)
     s->headersSent = true;
     const bool partial = (s->hdr->rangeStart >= 0 && s->hdr->rangeTotal > 0);
     QString resp;
-    if (partial) {
+    if (s->hdr->statusCode >= 400) {
+        /* 源站错误(403 过期/404/410 等)原样透传: 播放器据此报错并触发
+         * mainwindow 的 fallback 重新 resolve, 不能伪装成 200 喂错误页. */
+        resp += qFromUtf8("HTTP/1.1 ");
+        resp += QString::number(s->hdr->statusCode);
+        resp += qFromUtf8(" Error\r\n");
+        if (s->hdr->contentLength >= 0) {
+            resp += qFromUtf8("Content-Length: ");
+            resp += qLL((qint64)s->hdr->contentLength);
+            resp += qFromUtf8("\r\n");
+        }
+    } else if (partial) {
         resp += qFromUtf8("HTTP/1.1 206 Partial Content\r\n");
         resp += qFromUtf8("Content-Range: bytes ");
         resp += qLL((qint64)s->hdr->rangeStart);
@@ -783,9 +824,15 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
             s->offset = s->hdr->rangeStart;
         else
             s->offset = 0;
+        s->cacheable = (s->hdr->statusCode < 400);
         sendRespHeaders(s);
     }
     if (s->headOnly) return n;
+    if (s->cacheable && !s->cacheFp) {
+        /* 惰性打开: 错误响应(403 等)不产生空 .dat */
+        s->cacheFp = ::fopen(qToStd(s->datPath).c_str(), "rb+");
+        if (!s->cacheFp) s->cacheFp = ::fopen(qToStd(s->datPath).c_str(), "wb+");
+    }
     if (s->cacheFp) {
         ::fseek(s->cacheFp, (long)(s->offset + s->written), SEEK_SET);
         size_t wn = ::fwrite(ptr, 1, n, s->cacheFp);
@@ -909,6 +956,8 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     ctx.key = key;
     ctx.blockSize = blockSize;
     ctx.totalSize = totalKnown;
+    ctx.cacheable = true;
+    ctx.datPath = datPath;
 
     QString fetchUrl = origin;
     curl_easy_setopt(curl, CURLOPT_URL, qToStd(fetchUrl).c_str());
@@ -944,12 +993,6 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     }
     if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
 
-    /* open cache file for random write when caching sequential/aligned range */
-    if (!headOnly) {
-        ctx.cacheFp = ::fopen(qToStd(datPath).c_str(), "rb+");
-        if (!ctx.cacheFp) ctx.cacheFp = ::fopen(qToStd(datPath).c_str(), "wb+");
-    }
-
     fprintf(stderr, "[cache.video] miss id=%s q=%s ao=%d reqRange=%s origin=%s\n",
             qToStd(e.id).c_str(), qToStd(e.quality).c_str(), e.audioOnly ? 1 : 0,
             qToStd(rangeHeader).c_str(), qToStd(origin).c_str());
@@ -966,7 +1009,8 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     }
     curl_easy_cleanup(curl);
 
-    if (rc == CURLE_OK && ctx.written >= 0) {
+    if (rc == CURLE_OK && ctx.cacheable && ctx.written >= 0
+        && (hdr.statusCode == 200 || hdr.statusCode == 206)) {
         pthread_mutex_lock(&m_mu);
         VideoCacheEntry* ce = findEntryLocked(key);
         std::vector<unsigned char> bits2;
