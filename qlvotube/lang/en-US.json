@@ -102,6 +102,7 @@
   },
   "menu": {
     "download": "Download current video",
+    "audio_only": "Audio only (play/download)",
     "file": "&File",
     "edit": "&Edit",
     "tool": "&Tools",

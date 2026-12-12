@@ -146,7 +146,7 @@ PlayerBar::PlayerBar(QWidget* parent)
     : QWidget(parent), m_hasTrack(false), m_playing(false),
       m_progressMs(0), m_durationMs(0), m_hover(HitNone), m_dragging(false),
       m_volume(100), m_lastVolume(100), m_rate(1.0), m_muted(false),
-      m_repeatMode(0), m_shuffle(false), m_autoSkipUnplayable(true),
+      m_repeatMode(0), m_shuffle(false), m_autoSkipUnplayable(true), m_audioOnly(false),
       m_dlPct(0), m_dlVisible(false), m_bufferedMs(0),
       m_bufferedBytes(0), m_maxBytes(0), m_bytesPerSec(0),
       m_dlHideTimer(0), m_volumePopup(0), m_volumeSlider(0), m_muteCheck(0),
@@ -244,6 +244,7 @@ QRect PlayerBar::shuffleRect() const { int cx = width() / 2; return QRect(cx + 4
 QRect PlayerBar::downloadRect() const{ int cx = width() / 2; return QRect(cx + 99, 19, 20, 20); }
 QRect PlayerBar::bufferedRect() const{ int cx = width() / 2; return QRect(cx + 121, 19, 20, 20); }
 QRect PlayerBar::autoSkipUnplayableRect() const{ int cx = width() / 2; return QRect(cx - 155, 19, 20, 20); }
+QRect PlayerBar::audioOnlyRect() const{ int cx = width() / 2; return QRect(cx - 177, 19, 20, 20); }
 /* 单行字幕:右侧 EQ 按钮下方一行(夹在按钮行 y42 与进度条 y58 之间),
  * 右对齐到 width-14;不再占底部整行。绘制/命中均走此矩形。 */
 QRect PlayerBar::subtitleLineRect() const { return QRect(width() - 174, 44, 160, 13); }
@@ -557,6 +558,26 @@ void PlayerBar::paintEvent(QPaintEvent*)
         p.restore();
     }
 
+    /* 仅音频: "A" 标记(开=accent) */
+    {
+        QRect ar = audioOnlyRect();
+        const QColor ac = (m_hover == HitAudioOnly) ? pal.accent
+                        : (m_audioOnly ? pal.accent : pal.textMuted);
+        p.save();
+        p.setPen(QPen(ac, m_audioOnly ? 2 : 1));
+        p.setBrush(Qt::NoBrush);
+#ifdef QT3_BUILD
+        p.drawRoundRect(QRect(ar.left() + 1, ar.top() + 2, ar.width() - 2, ar.height() - 4), 25, 25);
+#else
+        p.drawRoundedRect(QRect(ar.left() + 1, ar.top() + 2, ar.width() - 2, ar.height() - 4), 3, 3);
+#endif
+        QFont f = p.font();
+        f.setBold(true);
+        p.setFont(f);
+        p.drawText(ar, Qt::AlignCenter, qFromUtf8("A"));
+        p.restore();
+    }
+
     /* 循环模式:off=圆点 / all=双弧箭头 / one=圆+1 */
     {
         QRect rp = repeatRect();
@@ -686,6 +707,8 @@ void PlayerBar::mousePressEvent(QMouseEvent* e)
         emit shuffleClicked();
     } else if (autoSkipUnplayableRect().contains(e->pos())) {
         emit autoSkipUnplayableClicked();
+    } else if (audioOnlyRect().contains(e->pos())) {
+        emit audioOnlyToggled(!m_audioOnly);
     } else if (rateRect().contains(e->pos())) {
         emit rateMenuRequested(mapToGlobal(e->pos()));
     } else if (rotateRect().contains(e->pos())
@@ -724,6 +747,7 @@ void PlayerBar::mouseMoveEvent(QMouseEvent* e)
     else if (repeatRect().contains(e->pos())) h = HitRepeat;
     else if (shuffleRect().contains(e->pos())) h = HitShuffle;
     else if (autoSkipUnplayableRect().contains(e->pos())) h = HitAutoSkipUnplayable;
+    else if (audioOnlyRect().contains(e->pos())) h = HitAudioOnly;
     if (h != m_hover) {
         m_hover = h;
         update();
@@ -735,6 +759,10 @@ void PlayerBar::mouseMoveEvent(QMouseEvent* e)
         showTempTooltip(this, bufferedRect(),
                         pbBufferedTip(m_bufferedMs, m_progressMs, m_bufferedBytes,
                                       m_maxBytes, m_bytesPerSec));
+    else if (m_hover == HitAudioOnly)
+        showTempTooltip(this, audioOnlyRect(),
+                        m_audioOnly ? qFromUtf8("仅音频：开（下次播放/下载生效）")
+                                    : qFromUtf8("仅音频：关"));
     else
         showTempTooltip(this, downloadRect(), QString());
 }
@@ -773,6 +801,13 @@ void PlayerBar::setAutoSkipUnplayable(bool on)
 {
     if (m_autoSkipUnplayable == on) return;
     m_autoSkipUnplayable = on;
+    update();
+}
+
+void PlayerBar::setAudioOnly(bool on)
+{
+    if (m_audioOnly == on) return;
+    m_audioOnly = on;
     update();
 }
 

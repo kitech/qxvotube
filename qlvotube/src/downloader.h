@@ -24,12 +24,14 @@ public:
     static QString defaultDownloadDir();
     // url=媒体直链;durationMs=已知时长(0=未知);outDir 默认 ~/Downloads/qlvotube
     /* referer/ua/proxy:媒体防盗链必需(bilibili 需 Referer+UA;YouTube 需代理) */
+    /* audioOnly=true: 仅保留音频(-vn),输出音频文件 */
     bool start(const QString& url, const QString& title, long durationMs,
                ProgressFn onPct, DoneFn onDone,
                const QString& outDir = QString(),
                const QString& referer = QString(),
                const QString& ua = QString(),
-               const QString& proxy = QString());
+               const QString& proxy = QString(),
+               bool audioOnly = false);
     void cancel();
 
 private slots:
@@ -45,6 +47,7 @@ private:
     int m_lastPct;
     QString m_out;
     QString m_errTail;
+    bool m_audioOnly;
     ProgressFn m_onPct;
     DoneFn m_onDone;
 };

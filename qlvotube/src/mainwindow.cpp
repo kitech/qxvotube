@@ -707,6 +707,7 @@ void MainWindow::buildCentralWidget()
         const QString as = Config::value("player.autoskip");
         m_autoSkipUnplayable = as.isEmpty() ? true : (as != qFromUtf8("0"));
     }
+    m_audioOnly = (Config::value(qFromUtf8("playback.audioOnly")) == qFromUtf8("1"));
     {
         const QString vol = Config::value("player.volume");
         const int v = vol.isEmpty() ? 100 : vol.toInt();
@@ -717,6 +718,7 @@ void MainWindow::buildCentralWidget()
         playerBar->setRepeatMode(m_repeatMode);
         playerBar->setShuffle(m_shuffle);
         playerBar->setAutoSkipUnplayable(m_autoSkipUnplayable);
+        playerBar->setAudioOnly(m_audioOnly);
     }
     restoreQueueSnapshot();
 
@@ -741,6 +743,8 @@ void MainWindow::buildCentralWidget()
                          this, SLOT(onShuffleClicked()));
         QObject::connect(playerBar, SIGNAL(autoSkipUnplayableClicked()),
                          this, SLOT(onAutoSkipUnplayableClicked()));
+        QObject::connect(playerBar, SIGNAL(audioOnlyToggled(bool)),
+                         this, SLOT(onAudioOnlyToggled(bool)));
         QObject::connect(playerBar, SIGNAL(rateChanged(double)),
                          this, SLOT(onRateChanged(double)));
         QObject::connect(playerBar, SIGNAL(rateMenuRequested(const QPoint&)),
@@ -966,6 +970,8 @@ void MainWindow::buildMenus()
     addMenuItem(tool, this, SLOT(onToggleEngine()), "menu.engine");
     addMenuItem(tool, this, SLOT(onLoadSubtitleFile()), "menu.subtitle");
     addMenuItem(tool, this, SLOT(onDownloadCurrent()), "menu.download");
+    addMenuSeparator(tool);
+    addMenuItem(tool, this, SLOT(onAudioOnlyMenu()), "menu.audio_only");
     MenuWidget34* help = static_cast<MenuWidget34*>(addTopMenu("menu.help"));
     addMenuItem(help, qApp, SLOT(aboutQt()), "menu.aboutqt");
     addMenuItem(help, this, SLOT(onAboutApp()), "menu.about_qlvotube");
@@ -2059,6 +2065,22 @@ void MainWindow::enterVideoMode(int index)
     playVideoAt(m_videoIdx);
 }
 
+static const qxv::Stream& pickStreamForMode(const qxv::PlayResult& pr, bool audioOnly)
+{
+    if (audioOnly) {
+        for (int i = 0; i < pr.streams.size(); ++i) {
+            const qxv::Stream& s = pr.streams[i];
+            const QString k = qToLower(s.kind);
+            const bool marked = qMapValue(s.extra, qFromUtf8("audioOnly"), QVariant(false)).toBool();
+            if (marked || k == qFromUtf8("audio") || k == qFromUtf8("m4a")
+                || k == qFromUtf8("opus") || k == qFromUtf8("aac")
+                || qIndexOf(k, qFromUtf8("audio")) >= 0)
+                return s;
+        }
+    }
+    return pr.streams.first();
+}
+
 /* 条目级不可用(可安全跳过);httpStatus 供 403 判定 */
 static bool cxSkipWorthy(const qxv::Result& r, int* httpStatus)
 {
@@ -2173,7 +2195,8 @@ void MainWindow::playVideoAt(int index)
     m_playFallbackInFlight = false;
     /* M7:默认分辨率(360P;auto=传空走源默认) */
     const QString wantQ = cxResolveQuality(Config::value("video.quality"));
-    auto onResolved = [this, index](const qxv::Result& r,
+    const bool audioOnlyResolve = m_audioOnly;
+    auto onResolved = [this, index, audioOnlyResolve](const qxv::Result& r,
                                     const qxv::PlayResult& pr) {
         endResolveBusy();
         VideoUiEvent* ev = new VideoUiEvent(VideoUiEvent::Status);
@@ -2205,7 +2228,7 @@ void MainWindow::playVideoAt(int index)
             m_errSkipRun = 0;         /* 成功即清零连续失败计数 */
             m_skipGuardId = QString();
             m_resolveRetryId = QString();
-            const qxv::Stream& st = pr.streams.first();
+            const qxv::Stream& st = pickStreamForMode(pr, audioOnlyResolve);
             ev->text = st.url;
             ev->referer = qMapValue(st.extra, qFromUtf8("referer"),
                                     qMapValue(st.extra, qFromUtf8("Referer"),
@@ -3182,6 +3205,25 @@ void MainWindow::onAutoSkipUnplayableClicked()
                              : qFromUtf8("无法播放时自动下一条:关"), 2500);
 }
 
+void MainWindow::onAudioOnlyMenu()
+{
+    onAudioOnlyToggled(!m_audioOnly);
+}
+
+void MainWindow::onAudioOnlyToggled(bool on)
+{
+    if (m_audioOnly == on) {
+        if (playerBar) playerBar->setAudioOnly(m_audioOnly);
+        return;
+    }
+    m_audioOnly = on;
+    if (playerBar) playerBar->setAudioOnly(on);
+    Config::setValue(qFromUtf8("playback.audioOnly"), on ? qFromUtf8("1") : qFromUtf8("0"));
+    SharedStatusBar::instance()->showMessage(
+        on ? qFromUtf8("仅音频已开启：下次播放/下载生效")
+           : qFromUtf8("仅音频已关闭：下次播放/下载生效"), 3000);
+}
+
 /* 无法播放时自动下一条:只处理条目级不可用;3 次上限 + 600ms 防抖 */
 bool MainWindow::skipUnplayableItem(const QString& why)
 {
@@ -3337,7 +3379,8 @@ void MainWindow::onDownloadCurrent()
     const long dur = (long)m_videoQueue[m_videoIdx].durationMs;
     SharedStatusBar::instance()->showMessage(qFromUtf8("解析下载地址…"), 4000);
     qxv::VideoProvider* p = m_curProv;
-    p->resolve(id, [this, id, title, dur, p](const qxv::Result& r,
+    const bool audioOnly = m_audioOnly;
+    p->resolve(id, [this, id, title, dur, p, audioOnly](const qxv::Result& r,
                                              const qxv::PlayResult& pr) {
         if (r.code != qxv::Err::Ok || pr.streams.isEmpty()) {
             SharedStatusBar::instance()->showMessageTyped(
@@ -3345,7 +3388,8 @@ void MainWindow::onDownloadCurrent()
                                     : r.message, StatusError, 5000);
             return;
         }
-        QString url = pr.streams.first().url;
+        const qxv::Stream& stPick = pickStreamForMode(pr, audioOnly);
+        QString url = stPick.url;
         const QString pid = p->id();
         QString referer = qFromUtf8("https://www.douyin.com/");
         if (pid == qFromUtf8("bilibili"))
@@ -3378,7 +3422,7 @@ void MainWindow::onDownloadCurrent()
                 else
                     SharedStatusBar::instance()->showMessageTyped(
                         qFromUtf8("下载失败: %1").arg(err), StatusError, 6000);
-            }, QString(), referer, ua, proxy);
+            }, QString(), referer, ua, proxy, audioOnly);
         if (!ok)
             SharedStatusBar::instance()->showMessageTyped(
                 qFromUtf8("下载启动失败(ffmpeg 不可用?)"), StatusError, 5000);
@@ -4024,7 +4068,7 @@ void MainWindow::onPlayerError(int code, const QString& msg)
                         QApplication::postEvent(this, ev);
                         return;
                     }
-                    const qxv::Stream& st = pr.streams.first();
+                    const qxv::Stream& st = pickStreamForMode(pr, m_audioOnly);
                     fprintf(stderr, "[QLVOTUBE][playback] fallback success: new_url=%s\n",
                             qToUtf8(st.url).data());
                     ev->text = st.url;

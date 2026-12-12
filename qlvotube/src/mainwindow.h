@@ -89,6 +89,8 @@ private slots:
     void onAutoSkipUnplayableClicked();
     void onSkipDelay();                 /* 600ms 防抖后执行下一项 */
     void onDownloadCurrent();
+    void onAudioOnlyMenu();
+    void onAudioOnlyToggled(bool on);
     void onVideoActivated(const QString& id);
     void onVideoContextMenu(const QString& id, const QPoint& globalPos);  /* M7 */
     void openComments(const QString& id);
@@ -191,6 +193,8 @@ private:
     int m_repeatMode = 0;          /* 0 off 1 all 2 one */
     bool m_shuffle = false;
     bool m_autoSkipUnplayable = true;
+    bool m_audioOnly = false;          /* 仅音频:默认 false,持久化 playback.audioOnly */
+    bool m_audioOnlyForResolve = false;/* 发起 resolve 时的模式快照 */
     int m_errSkipRun = 0;
     QString m_skipGuardId;
     QString m_pendingSkipWhy;       /* 待执行的自动跳过原因 */

@@ -40,7 +40,7 @@ static QString downloadDirDefault()
 } // namespace
 
 Downloader::Downloader(QObject* parent)
-    : QObject(parent), m_proc(0), m_durMs(0), m_lastPct(-1)
+    : QObject(parent), m_proc(0), m_durMs(0), m_lastPct(-1), m_audioOnly(false)
 {
 }
 
@@ -49,19 +49,30 @@ Downloader::~Downloader() { cancel(); }
 bool Downloader::start(const QString& url, const QString& title, long durationMs,
                        ProgressFn onPct, DoneFn onDone, const QString& outDir,
                        const QString& referer, const QString& ua,
-                       const QString& proxy)
+                       const QString& proxy,
+                       bool audioOnly)
 {
     if (m_proc != 0) return false;   // 并发 1
     if (url.isEmpty()) return false;
     QString dir = outDir.isEmpty() ? defaultDownloadDir() : outDir;
     QDir d(dir);
     if (!d.exists()) d.mkdir(dir);
-    QString out = dir + QChar('/') + sanitizeName(title) + qFromUtf8(".mp4");
+    QString ext = qFromUtf8(".mp4");
+    if (audioOnly) {
+        const QString u = qToLower(url);
+        if (qIndexOf(u, qFromUtf8(".webm")) >= 0 || qIndexOf(u, qFromUtf8("mime=audio/webm")) >= 0)
+            ext = qFromUtf8(".webm");
+        else if (qIndexOf(u, qFromUtf8(".mp3")) >= 0)
+            ext = qFromUtf8(".mp3");
+        else
+            ext = qFromUtf8(".m4a");
+    }
+    QString out = dir + QChar('/') + sanitizeName(title) + ext;
     /* 同名避开覆盖 */
     if (QFile::exists(out)) {
         for (int i = 2; i < 1000; ++i) {
             QString cand = dir + QChar('/') + sanitizeName(title)
-                         + qFromUtf8(" (%1).mp4").arg(i);
+                         + qFromUtf8(" (%1)").arg(i) + ext;
             if (!QFile::exists(cand)) { out = cand; break; }
         }
     }
@@ -70,6 +81,7 @@ bool Downloader::start(const QString& url, const QString& title, long durationMs
     m_durMs = durationMs;
     m_lastPct = -1;
     m_errTail = QString();
+    m_audioOnly = audioOnly;
     m_onPct = onPct;
     m_onDone = onDone;
 
@@ -83,9 +95,12 @@ bool Downloader::start(const QString& url, const QString& title, long durationMs
              << qFromUtf8("Referer: %1\r\n").arg(referer);
     if (!proxy.isEmpty())
         args << qFromUtf8("-http_proxy") << proxy;
-    args << qFromUtf8("-i") << url
-         << qFromUtf8("-c") << qFromUtf8("copy")
-         << qFromUtf8("-progress") << qFromUtf8("pipe:1")
+    args << qFromUtf8("-i") << url;
+    if (m_audioOnly)
+        args << qFromUtf8("-vn") << qFromUtf8("-c:a") << qFromUtf8("copy");
+    else
+        args << qFromUtf8("-c") << qFromUtf8("copy");
+    args << qFromUtf8("-progress") << qFromUtf8("pipe:1")
          << qFromUtf8("-nostats")
          << out;
 #ifdef QT3_BUILD

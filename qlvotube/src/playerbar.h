@@ -24,6 +24,8 @@ public:
     void setRepeatMode(int mode);        /* 0=off 1=all 2=one */
     void setShuffle(bool on);
     void setAutoSkipUnplayable(bool on); /* 无法播放时自动下一条 */
+    void setAudioOnly(bool on);
+    bool isAudioOnly() const { return m_audioOnly; }
     /* 下载进度 pie:0-100 / -1 未定 / -2 失败 / 100 完成(短暂留痕后隐) */
     void setDownloadState(int pct);
     /* 缓冲信息:比例=已缓冲字节/后端上限;秒数/字节/速度同刷新;常驻显示 */
@@ -56,6 +58,7 @@ signals:
     void repeatClicked();
     void shuffleClicked();
     void autoSkipUnplayableClicked();
+    void audioOnlyToggled(bool on);
 
 protected:
     void paintEvent(QPaintEvent* e);
@@ -73,7 +76,7 @@ private slots:
 private:
     enum Hit { HitNone, HitPrev, HitPlay, HitNext, HitProgress,
                HitVol, HitRate, HitRotate, HitEq, HitShot, HitSub, HitDownload, HitBuffered,
-               HitRepeat, HitShuffle, HitAutoSkipUnplayable, HitSubLine };
+               HitRepeat, HitShuffle, HitAutoSkipUnplayable, HitSubLine, HitAudioOnly };
     void setProgressFromX(int x);
     QRect coverRect() const;
     QRect titleRect() const;
@@ -90,6 +93,7 @@ private:
     QRect repeatRect() const;
     QRect shuffleRect() const;
     QRect autoSkipUnplayableRect() const;
+    QRect audioOnlyRect() const;
     QRect subtitleLineRect() const;
     QRect downloadRect() const;
     QRect bufferedRect() const;
@@ -108,6 +112,7 @@ private:
     int m_repeatMode;
     bool m_shuffle;
     bool m_autoSkipUnplayable;
+    bool m_audioOnly;
     int m_dlPct;                         /* -1 未定 / 0-100 / -2 失败 */
     bool m_dlVisible;
     long m_bufferedMs;                   /* 已缓冲总时长(ms),0=未知 */
