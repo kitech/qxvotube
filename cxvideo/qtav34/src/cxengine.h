@@ -99,6 +99,7 @@ public:
     virtual int audioTrackCount() const { return 0; }
     virtual int subtitleTrackCount() const { return 0; }
     virtual bool setAudioTrack(int /*idx*/) { return false; }      // -1=关闭
+    virtual bool setVideoTrack(int /*idx*/) { return false; }      // -1=关闭(仅音频)
     virtual bool setSubtitleTrack(int /*idx*/) { return false; }   // -1=关闭
     virtual bool setSubtitleFile(const QString& /*path*/) { return false; }
 

@@ -606,7 +606,7 @@ void BilibiliProvider::resolveQuality(const QString& id, const QString& quality,
         q.addQueryItem("qn", QString::number(qn));
         q.addQueryItem("platform", "html5");
         apiGet("/x/player/playurl", q.toString(),
-               [this, cb, bvid2, quality, ckey](const NetResponse& r) {
+               [this, cb, bvid2, cid2, qn, quality, ckey](const NetResponse& r) {
             if (!r.ok()) {
                 cb(withServer(Result::fail(Err::Network, r.error), r.status,
                               QString(), qbaHead(r.body, 200)), {});
@@ -617,18 +617,19 @@ void BilibiliProvider::resolveQuality(const QString& id, const QString& quality,
             if (res.code != Err::Ok) { cb(res, {}); return; }
             const cJSON* data = jobj(root.p, "data");
             PlayResult pr;
+            QString actual;
+            const QString kUA =
+                Fingerprint::chromeWeb(qFromUtf8("zh-CN,en-US"))
+                    .headers[0].second;
             cJSON* durl = jarr(data, "durl");
             if (durl && jsize(durl) > 0) {
-                const QString actual = labelForQn(jint(data, "quality", 0));
+                actual = labelForQn(jint(data, "quality", 0));
                 for (int i = 0; i < jsize(durl); ++i) {
                     const cJSON* dv = jat(durl, i);
                     Stream s;
                     s.url = jstr(dv, "url");
                     s.quality = actual;
                     s.kind = qFromUtf8("mp4");
-                    static const QString kUA =
-                        Fingerprint::chromeWeb(qFromUtf8("zh-CN,en-US"))
-                            .headers[0].second;
                     s.extra.insert(qFromUtf8("referer"),
                                    qFromUtf8("https://www.bilibili.com/"));
                     s.extra.insert(qFromUtf8("userAgent"), kUA);
@@ -645,14 +646,57 @@ void BilibiliProvider::resolveQuality(const QString& id, const QString& quality,
                     pr.streams.append(s);
                 }
             }
-            if (pr.streams.isEmpty())
-                cb(Result::fail(Err::NeedAuth,
-                   qFromUtf8("bilibili: no guest streams (dash only)")), {});
-            else {
-                m_cache.put(ckey, pr, streamcache::ttlFromUrl(
-                    pr.streams.first().url, 90 * 60 * 1000));
-                cb(Result::ok(), pr);
-            }
+            /* 追加 DASH 纯音频流: 仅音频播放/下载按 audioOnly 标记选择,
+             * 不再回退合流 mp4(那样仍会下载视频数据). */
+            QUrlQuery dq;
+            dq.addQueryItem("bvid", bvid2);
+            dq.addQueryItem("cid", cid2);
+            dq.addQueryItem("qn", QString::number(qn));
+            dq.addQueryItem("fnval", "16");
+            dq.addQueryItem("fnver", "0");
+            dq.addQueryItem("fourk", "1");
+            apiGet("/x/player/playurl", dq.toString(),
+                   [this, cb, ckey, pr, actual, quality, kUA](const NetResponse& r2) {
+                PlayResult out = pr;
+                if (r2.ok()) {
+                    JRoot droot;
+                    if (checkApi(r2.body, droot, credContext(m_cred)).code
+                        == Err::Ok) {
+                        const cJSON* ddata = jobj(droot.p, "data");
+                        const cJSON* dash = jobj(ddata, "dash");
+                        cJSON* arr = dash ? jarr(dash, "audio") : 0;
+                        int best = -1;
+                        int bestBw = -1;
+                        for (int i = 0; arr && i < jsize(arr); ++i) {
+                            const int bw = jint(jat(arr, i), "bandwidth", 0);
+                            if (bw > bestBw) { bestBw = bw; best = i; }
+                        }
+                        if (best >= 0) {
+                            const cJSON* a = jat(arr, best);
+                            Stream sa;
+                            sa.url = jstr(a, "baseUrl");
+                            if (sa.url.isEmpty()) sa.url = jstr(a, "base_url");
+                            sa.quality = actual;
+                            sa.kind = qFromUtf8("audio");
+                            sa.extra.insert(qFromUtf8("audioOnly"), true);
+                            sa.extra.insert(qFromUtf8("referer"),
+                                            qFromUtf8("https://www.bilibili.com/"));
+                            sa.extra.insert(qFromUtf8("userAgent"), kUA);
+                            if (!quality.isEmpty())
+                                sa.extra.insert(qFromUtf8("requestedQuality"), quality);
+                            if (!sa.url.isEmpty()) out.streams.append(sa);
+                        }
+                    }
+                }
+                if (out.streams.isEmpty()) {
+                    cb(Result::fail(Err::NeedAuth,
+                       qFromUtf8("bilibili: no guest streams (dash only)")), {});
+                    return;
+                }
+                m_cache.put(ckey, out, streamcache::ttlFromUrl(
+                    out.streams.first().url, 90 * 60 * 1000));
+                cb(Result::ok(), out);
+            });
         });
     };
 

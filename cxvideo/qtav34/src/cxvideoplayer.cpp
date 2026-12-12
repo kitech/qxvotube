@@ -219,6 +219,13 @@ bool CXVideoPlayer::setAudioTrack(int idx)
     return false;
 }
 
+bool CXVideoPlayer::setVideoTrack(int idx)
+{
+    if (m_engine != 0)
+        return m_engine->setVideoTrack(idx);
+    return false;
+}
+
 bool CXVideoPlayer::setSubtitleTrack(int idx)
 {
     if (m_engine != 0)

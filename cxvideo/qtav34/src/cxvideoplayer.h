@@ -49,6 +49,7 @@ public:
     int audioTrackCount() const;
     int subtitleTrackCount() const;
     bool setAudioTrack(int idx);
+    bool setVideoTrack(int idx);
     bool setSubtitleTrack(int idx);
     bool setSubtitleFile(const QString& path);
     // M3-B:EQ(passthrough,先锁名)

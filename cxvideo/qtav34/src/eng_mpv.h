@@ -42,6 +42,7 @@ public:
     int audioTrackCount() const;
     int subtitleTrackCount() const;
     bool setAudioTrack(int idx);      // -1=关闭(暗播)
+    bool setVideoTrack(int idx);      // -1=关闭(仅音频模式)
     bool setSubtitleTrack(int idx);   // -1=关闭
     bool setSubtitleFile(const QString& path);
 

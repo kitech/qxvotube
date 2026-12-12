@@ -704,6 +704,23 @@ bool CXEngineMpv::setAudioTrack(int idx)
     return cxMpvRunCmd3(api, h_mpv, "set", "aid", buf);
 }
 
+bool CXEngineMpv::setVideoTrack(int idx)
+{
+    if (h_mpv == 0)
+        return false;
+    CxMpvApi& api = CxMpvApi::instance();
+    if (idx < 0)
+        return cxMpvRunCmd3(api, h_mpv, "set", "vid", "no");
+    int id = cxMpvTrackIdByOrdinal(api, h_mpv, "video", idx);
+    if (id < 0) {
+        /* 尚未加载/无视频轨: 回到自动选择, 避免残留 vid=no. */
+        return cxMpvRunCmd3(api, h_mpv, "set", "vid", "auto");
+    }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", id);
+    return cxMpvRunCmd3(api, h_mpv, "set", "vid", buf);
+}
+
 bool CXEngineMpv::setSubtitleTrack(int idx)
 {
     if (h_mpv == 0)

@@ -1476,6 +1476,7 @@ void MainWindow::tryPlayTrack(const Track& t)
         return;
     }
     m_subIdx = -1; // M5-A3:换源字幕序号归位
+    if (m_player) m_player->setVideoTrack(m_audioOnly ? -1 : 0);
     m_player->openAsync(t.url);   /* 异步加载:慢网不阻塞 GUI;完成经 started/noticedError 回报 */
     m_curUrl = t.url;
     m_player->play(); // 外观层 play() 为 void;失败路径经 noticedError 走状态栏
@@ -2089,6 +2090,21 @@ static const qxv::Stream& pickStreamForMode(const qxv::PlayResult& pr, bool audi
     return pr.streams.first();
 }
 
+/* 仅音频请求但选中合流源时提示: 视频数据仍会被下载. */
+static void hintIfAudioFallback(bool audioOnlyRequested, const qxv::Stream& st)
+{
+    if (!audioOnlyRequested) return;
+    const QString k = qToLower(st.kind);
+    const bool marked = qMapValue(st.extra, qFromUtf8("audioOnly"), QVariant(false)).toBool();
+    const bool looksAudio = marked || k == qFromUtf8("audio") || k == qFromUtf8("m4a")
+        || k == qFromUtf8("opus") || k == qFromUtf8("aac")
+        || qIndexOf(k, qFromUtf8("audio")) >= 0;
+    if (!looksAudio) {
+        SharedStatusBar::instance()->showMessage(
+            qFromUtf8("未获取到纯音频流，已回退合流播放（仍会下载视频数据）"), 5000);
+    }
+}
+
 /* 条目级不可用(可安全跳过);httpStatus 供 403 判定 */
 static bool cxSkipWorthy(const qxv::Result& r, int* httpStatus)
 {
@@ -2252,6 +2268,7 @@ void MainWindow::playVideoAt(int index)
                         (m_curProv && m_curProv->supportsHls()) ? 1 : 0,
                         qToUtf8(st.kind).data(), looksAudio ? 1 : 0, qToUtf8(st.url).data());
             }
+            hintIfAudioFallback(audioOnlyResolve, st);
             ev->text = st.url;
             ev->referer = qMapValue(st.extra, qFromUtf8("referer"),
                                     qMapValue(st.extra, qFromUtf8("Referer"),
@@ -3280,6 +3297,8 @@ void MainWindow::onAudioOnlyToggled(bool on)
     }
     m_audioOnly = on;
     if (playerBar) playerBar->setAudioOnly(on);
+    /* 仅音频: 关闭视频轨(对合流源省解码/渲染; 纯音频源本无视频轨). */
+    if (m_player) m_player->setVideoTrack(on ? -1 : 0);
     Config::setValue(qFromUtf8("playback.audioOnly"), on ? qFromUtf8("1") : qFromUtf8("0"));
     SharedStatusBar::instance()->showMessage(
         on ? qFromUtf8("仅音频已开启：下次播放/下载生效")
@@ -4169,6 +4188,7 @@ void MainWindow::onPlayerError(int code, const QString& msg)
                                 (p && p->supportsHls()) ? 1 : 0,
                                 qToUtf8(st.kind).data(), looksAudio ? 1 : 0, qToUtf8(st.url).data());
                     }
+                    hintIfAudioFallback(m_audioOnly, st);
                     fprintf(stderr, "[QLVOTUBE][playback] fallback success: new_url=%s\n",
                             qToUtf8(st.url).data());
                     ev->text = st.url;
