@@ -675,11 +675,6 @@ void PlayerBar::paintEvent(QPaintEvent*)
 
 void PlayerBar::mousePressEvent(QMouseEvent* e)
 {
-    if (m_hasTrack && (coverRect().contains(e->pos())
-                       || titleRect().contains(e->pos()))) {
-        emit videoSurfaceRequested();
-        return;
-    }
     if (getenv("QLVOTUBE_DEBUG") != 0) {
         qDebug("pbar w=%d click=%d,%d vol=%d,%d rate=%d,%d rotate=%d,%d"
                " eq=%d,%d shot=%d,%d",
@@ -720,6 +715,10 @@ void PlayerBar::mousePressEvent(QMouseEvent* e)
         emit eqRequested();
     } else if (shotRect().contains(e->pos())) {
         emit shotRequested();
+    } else if (m_hasTrack && (coverRect().contains(e->pos())
+                              || titleRect().contains(e->pos()))) {
+        /* 标题区与 A/自动下一条按钮有重叠: 按钮命中优先, 这里放最后. */
+        emit videoSurfaceRequested();
     }
 }
 

@@ -936,6 +936,43 @@ void MainWindow::refreshMenuTexts()
     for (int i = 0; i < (int)topMenuRefs.size() && i < kTopMenuKeyCount; i++) {
         setTopMenuText(i, _(qFromUtf8(kTopMenuKeys[i])));
     }
+    applyMenuMinWidths();   /* 语言切换后文本变长, 重算最小宽度 */
+}
+
+/* 菜单弹层按“最宽条目 + 留白”设最小宽度: 不同字体/DPI 下不裁剪.
+ * 只设下限, 不改变 QMenu 自身的尺寸计算. */
+void MainWindow::applyMenuMinWidths()
+{
+    for (size_t i = 0; i < menuItemRefs.size(); i++) {
+        const MenuItemRef& ref = menuItemRefs[i];
+        if (!ref.key || !ref.owner) continue;
+        const QString text = _(qFromUtf8(ref.key));
+#ifdef QT3_BUILD
+        QPopupMenu* m = static_cast<QPopupMenu*>(ref.owner);
+        const int want = m->fontMetrics().width(text) + 48;
+        if (m->minimumWidth() < want) m->setMinimumWidth(want);
+#else
+        QMenu* m = static_cast<QMenu*>(ref.owner);
+        const int want = m->fontMetrics().width(text) + 48;
+        if (m->minimumWidth() < want) m->setMinimumWidth(want);
+#endif
+    }
+}
+
+/* 菜单项勾选状态(Qt3: QMenuItem; Qt4+: QAction). */
+void MainWindow::setMenuItemCheckable(MenuItemRef& ref, bool on)
+{
+#ifdef QT3_BUILD
+    QPopupMenu* m = ref.owner ? static_cast<QPopupMenu*>(ref.owner) : 0;
+    /* Qt3: setItemChecked 会按需把菜单项变为可勾选并设置对号. */
+    if (m) m->setItemChecked(ref.id, on);
+#else
+    QAction* a = ref.action ? static_cast<QAction*>(ref.action) : 0;
+    if (a) {
+        a->setCheckable(true);
+        a->setChecked(on);
+    }
+#endif
 }
 
 void MainWindow::buildMenus()
@@ -973,10 +1010,13 @@ void MainWindow::buildMenus()
     addMenuItem(tool, this, SLOT(onDownloadCurrent()), "menu.download");
     addMenuSeparator(tool);
     addMenuItem(tool, this, SLOT(onAudioOnlyMenu()), "menu.audio_only");
+    m_audioOnlyMenuRef = menuItemRefs.back();
+    setMenuItemCheckable(m_audioOnlyMenuRef, m_audioOnly);
     MenuWidget34* help = static_cast<MenuWidget34*>(addTopMenu("menu.help"));
     addMenuItem(help, qApp, SLOT(aboutQt()), "menu.aboutqt");
     addMenuItem(help, this, SLOT(onAboutApp()), "menu.about_qlvotube");
     mb->finalize();
+    applyMenuMinWidths();
 }
 
 void MainWindow::buildAppearanceMenus()
@@ -3297,6 +3337,14 @@ void MainWindow::onAudioOnlyToggled(bool on)
     }
     m_audioOnly = on;
     if (playerBar) playerBar->setAudioOnly(on);
+    if (m_audioOnlyMenuRef.owner
+#ifdef QT3_BUILD
+        || m_audioOnlyMenuRef.id >= 0
+#else
+        || m_audioOnlyMenuRef.action
+#endif
+        )
+        setMenuItemCheckable(m_audioOnlyMenuRef, on);
     /* 仅音频: 关闭视频轨(对合流源省解码/渲染; 纯音频源本无视频轨). */
     if (m_player) m_player->setVideoTrack(on ? -1 : 0);
     Config::setValue(qFromUtf8("playback.audioOnly"), on ? qFromUtf8("1") : qFromUtf8("0"));

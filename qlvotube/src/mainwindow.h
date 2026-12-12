@@ -263,6 +263,8 @@ private:
     void* addSubMenu(void* parentMenu, const QString& title, const char* key);
     void addMenuSeparator(void* menu);
     void refreshMenuTexts();
+    void applyMenuMinWidths();
+    void setMenuItemCheckable(MenuItemRef& ref, bool on);
     void setTopMenuText(int index, const QString& text);
     void refreshAppearanceMenuTexts();
     void updateAppearanceTooltips();
@@ -378,6 +380,7 @@ private:
     std::vector<AppearanceMenuItemRef> m_appearanceItems;
     std::vector<MenuItemRef> menuItemRefs;
     std::vector<MenuItemRef> topMenuRefs;
+    MenuItemRef m_audioOnlyMenuRef;   /* 仅音频菜单项(对号同步) */
     bool forceQuit;
 };
 #endif // MAINWINDOW_H
