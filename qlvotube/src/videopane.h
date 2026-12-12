@@ -26,6 +26,7 @@ public:
     void setSubtitleText(const QString& text); // 空串=隐藏(M5-A3)
     // M7:顶栏右侧实时分辨率/档位(如 "1920×1080 · 720P")
     void setVideoInfoText(const QString& text);
+    void setAudioOnlyMode(bool on);            /* 仅音频:显示圆形无视频占位 */
 
 signals:
     void backRequested();
@@ -52,6 +53,8 @@ private:
     QLabel* m_infoLabel;      /* M7:分辨率/档位 */
     QLabel* m_subLabel;
     QTimer* m_clickTimer;     /* 单击/双击判定 */
+    QWidget* m_audioOnlyOverlay;
+    bool m_audioOnly;
 };
 
 #endif // VIDEOPANE_H

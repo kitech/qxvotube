@@ -2131,6 +2131,7 @@ void MainWindow::playVideoAt(int index)
         if (playerBar) playerBar->setTrack(m_videoQueue[index]);
         if (contentView) contentView->setPlayingVideoId(id);
         if (videoPane) videoPane->setVideoTitle(m_videoQueue[index].title);
+        if (videoPane) videoPane->setAudioOnlyMode(m_audioOnly);
         SharedStatusBar::instance()->showMessage(_("content.resolving"), 3000);
         VideoUiEvent* ev = new VideoUiEvent(VideoUiEvent::Status);
         ev->gen = m_gridGen;             /* 与 customEvent 代际校验一致,否则被当陈旧丢弃 */
@@ -2174,6 +2175,7 @@ void MainWindow::playVideoAt(int index)
     if (playerBar) playerBar->setTrack(m_videoQueue[index]);
     if (contentView) contentView->setPlayingVideoId(id);   /* 列表 ▶ 标识 */
     if (videoPane) videoPane->setVideoTitle(m_videoQueue[index].title);   /* 视频页顶栏标题 */
+    if (videoPane) videoPane->setAudioOnlyMode(m_audioOnly);
     /* 字幕:播放时自动拉(仅 YouTube;其它源空壳显式 Unsupported) */
     requestSubtitles(id);
     if (getenv("QLVOTUBE_DEBUG") != 0) {

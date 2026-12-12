@@ -5,11 +5,79 @@
 #include <qevent.h>
 #include <qtimer.h>
 #include <qapplication.h>
+#include <qpainter.h>
+#include <math.h>
+
+namespace {
+/* 仅音频占位:圆形测试图样(同心圆+旋转扫描线),不显示视频帧/不使用雪花 */
+class AudioOnlyOverlay : public QWidget {
+public:
+    explicit AudioOnlyOverlay(QWidget* parent = 0) : QWidget(parent), m_angle(0), m_timerId(0)
+    {
+#ifndef QT3_BUILD
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+#endif
+        setMouseTracking(false);
+    }
+    void startAnim() { if (m_timerId == 0) m_timerId = startTimer(100); update(); }
+    void stopAnim() { if (m_timerId != 0) { killTimer(m_timerId); m_timerId = 0; } }
+protected:
+    void mousePressEvent(QMouseEvent* e)
+    {
+#ifdef QT3_BUILD
+        e->ignore();
+#else
+        e->ignore();
+#endif
+    }
+    void mouseReleaseEvent(QMouseEvent* e) { e->ignore(); }
+    void mouseDoubleClickEvent(QMouseEvent* e) { e->ignore(); }
+    void wheelEvent(QWheelEvent* e) { e->ignore(); }
+    void timerEvent(QTimerEvent* e)
+    {
+#ifndef QT3_BUILD
+        if (e->timerId() != m_timerId) { QWidget::timerEvent(e); return; }
+#else
+        (void)e;
+#endif
+        m_angle = (m_angle + 6) % 360;
+        update();
+    }
+    void paintEvent(QPaintEvent*)
+    {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(18, 18, 18));
+        const int side = (width() < height()) ? width() : height();
+        const int r = side / 4;
+        if (r <= 10) return;
+        const QPoint c(width() / 2, height() / 2 - 10);
+        p.setPen(QPen(QColor(160, 160, 160), 2));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(c.x() - r, c.y() - r, 2 * r, 2 * r);
+        p.drawEllipse(c.x() - r * 2 / 3, c.y() - r * 2 / 3, 4 * r / 3, 4 * r / 3);
+        p.drawEllipse(c.x() - r / 3, c.y() - r / 3, 2 * r / 3, 2 * r / 3);
+        p.drawEllipse(c.x() - 3, c.y() - 3, 6, 6);
+        p.drawLine(c.x() - r, c.y(), c.x() + r, c.y());
+        p.drawLine(c.x(), c.y() - r, c.x(), c.y() + r);
+        const double a = m_angle * 3.14159265358979323846 / 180.0;
+        p.setPen(QPen(QColor(120, 220, 120), 2));
+        p.drawLine(c.x(), c.y(), c.x() + int(cos(a) * r), c.y() + int(sin(a) * r));
+        p.setPen(QPen(QColor(120, 220, 120), 1));
+        p.drawEllipse(c.x() - (r + 4), c.y() - (r + 4), 2 * (r + 4), 2 * (r + 4));
+        p.setPen(QColor(220, 220, 220));
+        p.drawText(QRect(0, c.y() + r + 14, width(), 24),
+                   Qt::AlignHCenter | Qt::AlignTop, qFromUtf8("仅音频播放中"));
+    }
+private:
+    int m_angle;
+    int m_timerId;
+};
+}
 
 VideoPane::VideoPane(QWidget* parent)
     : QWidget(parent), m_surface(0), m_renderer(0), m_lay(0),
       m_backBtn(0), m_engineLabel(0), m_titleLabel(0), m_subLabel(0),
-      m_clickTimer(0)
+      m_clickTimer(0), m_audioOnlyOverlay(0), m_audioOnly(false)
 {
 #ifdef QT3_BUILD
     setBackgroundColor(QColor(0, 0, 0)); // Qt3 无 palette/autoFill
@@ -80,6 +148,10 @@ VideoPane::VideoPane(QWidget* parent)
     m_subLabel->setAlignment(Qt::AlignCenter);
     m_subLabel->hide();
 
+    m_audioOnlyOverlay = new AudioOnlyOverlay(m_surface);
+    m_audioOnlyOverlay->hide();
+    m_audioOnlyOverlay->installEventFilter(this);
+
     /* 画面单击/双击判定:按下启动,期间收到双击则取消 */
     m_clickTimer = new QTimer(this);
 #ifndef QT3_BUILD
@@ -110,6 +182,11 @@ void VideoPane::setRendererWidget(QWidget* w)
     w->setGeometry(0, 0, m_surface->width(), m_surface->height());
     w->show();
     w->raise();
+    if (m_audioOnly && m_audioOnlyOverlay != 0) {
+        m_audioOnlyOverlay->setGeometry(0, 0, m_surface->width(), m_surface->height());
+        m_audioOnlyOverlay->show();
+        m_audioOnlyOverlay->raise();
+    }
 }
 
 void VideoPane::setSubtitleText(const QString& text)
@@ -148,6 +225,21 @@ void VideoPane::setVideoInfoText(const QString& text)
         m_infoLabel->setText(text);
 }
 
+void VideoPane::setAudioOnlyMode(bool on)
+{
+    m_audioOnly = on;
+    if (m_audioOnlyOverlay == 0 || m_surface == 0) return;
+    m_audioOnlyOverlay->setGeometry(0, 0, m_surface->width(), m_surface->height());
+    if (on) {
+        m_audioOnlyOverlay->show();
+        m_audioOnlyOverlay->raise();
+        ((AudioOnlyOverlay*)m_audioOnlyOverlay)->startAnim();
+    } else {
+        ((AudioOnlyOverlay*)m_audioOnlyOverlay)->stopAnim();
+        m_audioOnlyOverlay->hide();
+    }
+}
+
 void VideoPane::contextMenuEvent(QContextMenuEvent* e)
 {
     emit contextMenuRequested(e->globalPos());
@@ -157,6 +249,8 @@ void VideoPane::contextMenuEvent(QContextMenuEvent* e)
 void VideoPane::resizeEvent(QResizeEvent* e)
 {
     QWidget::resizeEvent(e);
+    if (m_audioOnlyOverlay != 0 && m_surface != 0)
+        m_audioOnlyOverlay->setGeometry(0, 0, m_surface->width(), m_surface->height());
     // m_surface 由外层 m_lay 管理，renderer 由 m_surface 的布局管理；
     // 二者尺寸自动联动，不再手动 setGeometry（原实现高度沿用旧值会卡住）。
 }
@@ -168,7 +262,7 @@ void VideoPane::onSurfaceClickTimeout()
 
 bool VideoPane::eventFilter(QObject* o, QEvent* e)
 {
-    if (o == m_surface || o == m_renderer) {
+    if (o == m_surface || o == m_renderer || o == m_audioOnlyOverlay) {
         const QEvent::Type t = e->type();
         if (t == QEvent::MouseButtonPress) {
             QMouseEvent* me = static_cast<QMouseEvent*>(e);
@@ -208,11 +302,14 @@ bool VideoPane::eventFilter(QObject* o, QEvent* e)
 #endif
             emit surfaceHint(d < 0 ? HintWheelDown : HintWheelUp);
             return true;
-        } else if (o == m_surface && t == QEvent::Resize && m_renderer != 0) {
+        } else if (o == m_surface && t == QEvent::Resize) {
             // 用事件自带的新尺寸,避开旧实现"沿用 m_surface->height()"的 stale 值
             QResizeEvent* re = static_cast<QResizeEvent*>(e);
             QSize s = re->size();
-            m_renderer->setGeometry(0, 0, s.width(), s.height());
+            if (m_renderer != 0)
+                m_renderer->setGeometry(0, 0, s.width(), s.height());
+            if (m_audioOnlyOverlay != 0)
+                m_audioOnlyOverlay->setGeometry(0, 0, s.width(), s.height());
         }
     }
     return QWidget::eventFilter(o, e);
