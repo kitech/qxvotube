@@ -4610,15 +4610,15 @@ void MainWindow::customEvent(CustomEventBase* event)
             m_curPlayUrl = e->text;
             m_curPlayId = e->chipKey;
             m_playFallbackInFlight = false;
-            /* 边播边缓存(Phase 1): 仅 progressive http(s), 不处理 m3u8/livetv/local. */
+            /* 边播边缓存: progressive 与 HLS VOD 都交给本地代理;
+             * 直播/本地文件旁路. */
             {
                 const QString lower = qToLower(t.url);
                 const bool isHttp = lower.startsWith(qFromUtf8("http://"))
                                  || lower.startsWith(qFromUtf8("https://"));
-                const bool isM3u8 = qIndexOf(lower, qFromUtf8(".m3u8")) >= 0;
                 const bool isLive = e->chipKey.startsWith(qFromUtf8("livetv:"))
                                  || e->chipKey.startsWith(qFromUtf8("local:"));
-                if (isHttp && !isM3u8 && !isLive && m_videoMode) {
+                if (isHttp && !isLive && m_videoMode) {
                     QString provId;
                     if (m_curProv) provId = m_curProv->id();
                     const QString cached = VideoCache::instance()->proxyUrlFor(

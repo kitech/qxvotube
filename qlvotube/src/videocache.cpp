@@ -46,6 +46,19 @@ static QString detachString(const QString& s)
     return QString::fromUtf8(qToUtf8(s));
 }
 
+/* 跨线程使用前把条目里的隐式共享字符串全部脱钩(同上原因). */
+static void detachEntryFields(VideoCacheEntry& e)
+{
+    e.id = detachString(e.id);
+    e.quality = detachString(e.quality);
+    e.provider = detachString(e.provider);
+    e.kind = detachString(e.kind);
+    e.lastUrl = detachString(e.lastUrl);
+    e.referer = detachString(e.referer);
+    e.userAgent = detachString(e.userAgent);
+    e.proxy = detachString(e.proxy);
+}
+
 #ifdef QT3_BUILD
 #define MAP_IT_DATA(it) (it).data()
 #else
@@ -225,6 +238,151 @@ static QString readLine(int fd)
         out += QChar((unsigned char)c);
     }
     return out;
+}
+
+/* ── HLS 辅助 ─────────────────────────────────────────────────── */
+
+static QString stripBom(const QString& s)
+{
+    if (s.length() > 0 && s[0] == QChar(0xFEFF)) return s.mid(1);
+    return s;
+}
+
+static void splitLines(const QString& text, QStringList& lines)
+{
+    lines.clear();
+    QString cur;
+    for (int i = 0; i < (int)text.length(); ++i) {
+        const QChar c = text[i];
+        if (c == QChar('\n')) { lines.append(cur); cur = QString(); }
+        else if (c == QChar('\r')) continue;
+        else cur += c;
+    }
+    if (!cur.isEmpty()) lines.append(cur);
+}
+
+/* URI 属性值: NAME="..." */
+static QString attrValue(const QString& line, const QString& name)
+{
+    const QString pat = name + qFromUtf8("=\"");
+    const int p = qIndexOf(line, pat);
+    if (p < 0) return QString();
+    const int start = p + pat.length();
+    const int end = qIndexOf(line, qFromUtf8("\""), start);
+    if (end < 0) return QString();
+    return line.mid(start, end - start);
+}
+
+static QString replaceAttrValue(const QString& line, const QString& name, const QString& value)
+{
+    const QString pat = name + qFromUtf8("=\"");
+    const int p = qIndexOf(line, pat);
+    if (p < 0) return line;
+    const int start = p + pat.length();
+    const int end = qIndexOf(line, qFromUtf8("\""), start);
+    if (end < 0) return line;
+    return line.left(start) + value + line.mid(end);
+}
+
+/* 相对 URI 解析(含 ./ ../ 归一化); 基准是重定向后的最终 URL. */
+static QString resolveUrl(const QString& base, const QString& ref)
+{
+    const QString r = trimWs(ref);
+    if (r.isEmpty()) return base;
+    const QString lr = qToLower(r);
+    if (lr.startsWith(qFromUtf8("http://")) || lr.startsWith(qFromUtf8("https://")))
+        return r;
+    const int schemeEnd = qIndexOf(base, qFromUtf8("://"));
+    if (schemeEnd < 0) return r;
+    const QString scheme = base.left(schemeEnd);
+    const QString rest = base.mid(schemeEnd + 3);
+    if (lr.startsWith(qFromUtf8("//")))
+        return scheme + qFromUtf8(":") + r;
+    const int hostEnd = qIndexOf(rest, qFromUtf8("/"));
+    const QString authority = hostEnd >= 0 ? rest.left(hostEnd) : rest;
+    if (r.startsWith(qFromUtf8("/")))
+        return scheme + qFromUtf8("://") + authority + r;
+    QString basePath = hostEnd >= 0 ? rest.mid(hostEnd) : qFromUtf8("/");
+    const int qm = qIndexOf(basePath, qFromUtf8("?"));
+    if (qm >= 0) basePath = basePath.left(qm);
+    const int lastSlash = qLastIndexOf(basePath, qFromUtf8("/"));
+    const QString dir = lastSlash >= 0 ? basePath.left(lastSlash + 1) : qFromUtf8("/");
+    const QString joined = dir + r;
+    QStringList segs;
+    int i = 0;
+    for (;;) {
+        int j = qIndexOf(joined, qFromUtf8("/"), i);
+        if (j < 0) j = joined.length();
+        const QString seg = joined.mid(i, j - i);
+        if (seg == qFromUtf8(".")) { /* skip */ }
+        else if (seg == qFromUtf8("..")) { if (!segs.isEmpty()) segs.erase(--segs.end()); }
+        else segs.append(seg);
+        if (j >= (int)joined.length()) break;
+        i = j + 1;
+    }
+    QString path;
+    for (int k = 0; k < (int)segs.size(); ++k) {
+        path += segs[k];
+        if (k + 1 < (int)segs.size()) path += QChar('/');
+    }
+    return scheme + qFromUtf8("://") + authority + path;
+}
+
+static bool hlsIsMaster(const QStringList& lines)
+{
+    for (QStringList::ConstIterator it = lines.begin(); it != lines.end(); ++it) {
+        const QString& l = *it;
+        if (l.startsWith(qFromUtf8("#EXT-X-STREAM-INF"))
+            || l.startsWith(qFromUtf8("#EXT-X-MEDIA:"))
+            || l.startsWith(qFromUtf8("#EXT-X-I-FRAME-STREAM-INF")))
+            return true;
+    }
+    return false;
+}
+
+static bool hlsHasEndlist(const QStringList& lines)
+{
+    for (QStringList::ConstIterator it = lines.begin(); it != lines.end(); ++it)
+        if ((*it).startsWith(qFromUtf8("#EXT-X-ENDLIST"))) return true;
+    return false;
+}
+
+static bool hlsIsDrm(const QStringList& lines)
+{
+    for (QStringList::ConstIterator it = lines.begin(); it != lines.end(); ++it) {
+        const QString& l = *it;
+        if (!l.startsWith(qFromUtf8("#EXT-X-KEY"))
+            && !l.startsWith(qFromUtf8("#EXT-X-SESSION-KEY")))
+            continue;
+        if (qIndexOf(l, qFromUtf8("METHOD=NONE")) >= 0) continue;
+        if (qIndexOf(l, qFromUtf8("METHOD=SAMPLE-AES")) >= 0) return true;
+        const QString kf = attrValue(l, qFromUtf8("KEYFORMAT"));
+        if (!kf.isEmpty() && kf != qFromUtf8("identity")) return true;
+    }
+    return false;
+}
+
+static void sendHttpResponse(int fd, int code, const QString& reason,
+                             const QString& contentType, const QByteArray& body,
+                             bool headOnly)
+{
+    QString resp = qFromUtf8("HTTP/1.1 ");
+    resp += QString::number(code) + qFromUtf8(" ") + reason + qFromUtf8("\r\n");
+    resp += qFromUtf8("Content-Type: ") + contentType + qFromUtf8("\r\n");
+    resp += qFromUtf8("Content-Length: ") + qLL((qint64)body.size()) + qFromUtf8("\r\n");
+    resp += qFromUtf8("Connection: close\r\n\r\n");
+    if (!sendStr(fd, resp)) return;
+    if (!headOnly && !body.isEmpty()) sendAll(fd, body.data(), (size_t)body.size());
+}
+
+/* 内存写入回调(manifest/key 等小资源), 上限 8MB. */
+static size_t curlMemCb(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    std::string* out = (std::string*)userdata;
+    const size_t n = size * nmemb;
+    if (out->size() + n > 8 * 1024 * 1024) return 0;
+    out->append(ptr, n);
+    return n;
 }
 
 } // namespace
@@ -411,6 +569,13 @@ void VideoCache::removeEntryFilesLocked(const QString& key)
     if (e->cachedSize > 0) m_usedBytes -= e->cachedSize;
     if (m_usedBytes < 0) m_usedBytes = 0;
     m_entries.remove(key);
+    /* 同步清掉该条目的 HLS 子资源表项. */
+    QStringList staleSubs;
+    for (QMap<QString, HlsSub>::Iterator hs = m_hlsSubs.begin(); hs != m_hlsSubs.end(); ++hs) {
+        if (MAP_IT_DATA(hs).entryKey == key) staleSubs.push_back(hs.key());
+    }
+    for (QStringList::ConstIterator si = staleSubs.begin(); si != staleSubs.end(); ++si)
+        m_hlsSubs.remove(*si);
 }
 
 void VideoCache::evictIfNeededLocked(qint64 needBytes)
@@ -507,6 +672,10 @@ bool VideoCache::ensureStarted(const QString& dataDir)
     m_cacheDir = dataDir + qFromUtf8("/votube_video_cache");
     mkdirP(m_cacheDir);
     mkdirP(m_cacheDir + qFromUtf8("/tmp"));
+    /* HLS 本地路径的进程内随机盐: 本机其它进程不可枚举. */
+    ::srand((unsigned)time(NULL) ^ (unsigned)::getpid());
+    m_hlsSalt = qLL(nowMs()) + qFromUtf8("-") + QString::number((long)::rand())
+                + qFromUtf8("-") + qLL((qint64)::getpid());
     /* 多线程使用 libcurl 前必须全局初始化一次. */
     curl_global_init(CURL_GLOBAL_DEFAULT);
     /* 24h 前的半成品视为残留: 正常原子写瞬时完成. */
@@ -592,14 +761,20 @@ QString VideoCache::proxyUrlFor(const QString& provider, const QString& videoId,
 
     pthread_mutex_lock(&m_mu);
     const QString key = makeKey(videoId, quality, audioOnly);
+    const bool wantHls = isHlsUrl(originUrl);
     VideoCacheEntry* e = findEntryLocked(key);
+    if (e && ((e->kind == qFromUtf8("hls")) != wantHls)) {
+        /* 同一 key 从 progressive 变 HLS(或反之): 旧分块表/文件作废. */
+        removeEntryFilesLocked(key);
+        e = 0;
+    }
     if (!e) {
         VideoCacheEntry ne;
         ne.id = videoId;
         ne.quality = quality.isEmpty() ? qFromUtf8("default") : quality;
         ne.audioOnly = audioOnly;
         ne.provider = provider;
-        ne.kind = qFromUtf8("progressive");
+        ne.kind = wantHls ? qFromUtf8("hls") : qFromUtf8("progressive");
         ne.totalSize = -1;
         ne.cachedSize = 0;
         ne.completed = false;
@@ -618,6 +793,22 @@ QString VideoCache::proxyUrlFor(const QString& provider, const QString& videoId,
         e->userAgent = userAgent;
         e->proxy = proxy;
     }
+    QString localUrl;
+    if (wantHls) {
+        const QString prefix = itemPrefix(videoId, quality, audioOnly);
+        HlsSub sub;
+        sub.entryKey = key;
+        sub.kind = qFromUtf8("playlist");
+        sub.url = originUrl;
+        sub.playlistId = 0;
+        sub.index = 0;
+        sub.rangeStart = -1;
+        sub.rangeEnd = -1;
+        m_hlsSubs.insert(prefix + qFromUtf8("/p0.m3u8"), sub);
+        localUrl = qFromUtf8("http://127.0.0.1:") + QString::number(m_port)
+                   + qFromUtf8("/hls/") + m_hlsSalt + qFromUtf8("/")
+                   + prefix + qFromUtf8("/p0.m3u8");
+    }
     /* 同一 key 只保留最新 token, 防止 token 表无限增长. */
     QStringList stale;
     for (QMap<QString, QString>::Iterator t = m_tokens.begin(); t != m_tokens.end(); ++t) {
@@ -635,6 +826,7 @@ QString VideoCache::proxyUrlFor(const QString& provider, const QString& videoId,
     saveIndexLocked();
     pthread_mutex_unlock(&m_mu);
 
+    if (!localUrl.isEmpty()) return localUrl;
     return qFromUtf8("http://127.0.0.1:") + QString::number(m_port)
            + qFromUtf8("/v/") + token;
 }
@@ -666,14 +858,7 @@ QString VideoCache::lookupOriginLocked(const QString& token, VideoCacheEntry& ou
     if (!e) return QString();
     out = *e;
     /* 出锁后由连接线程使用, 必须与索引里的数据彻底脱钩. */
-    out.id = detachString(out.id);
-    out.quality = detachString(out.quality);
-    out.provider = detachString(out.provider);
-    out.kind = detachString(out.kind);
-    out.lastUrl = detachString(out.lastUrl);
-    out.referer = detachString(out.referer);
-    out.userAgent = detachString(out.userAgent);
-    out.proxy = detachString(out.proxy);
+    detachEntryFields(out);
     QMap<QString, QString>::Iterator it2 = m_tokenUrls.find(token);
     if (it2 != m_tokenUrls.end()) return detachString(MAP_IT_DATA(it2));
     return detachString(e->lastUrl);
@@ -770,6 +955,11 @@ void VideoCache::handleClient(int fd)
     const QString prefix = qFromUtf8("/v/");
     if (qToLower(target.left(prefix.length())) == prefix)
         token = target.mid(prefix.length());
+    const QString hlsPrefix = qFromUtf8("/hls/");
+    if (qToLower(target.left(hlsPrefix.length())) == hlsPrefix) {
+        serveHlsRequest(fd, target, rangeHeader, headOnly);
+        return;
+    }
     if (token.isEmpty()) {
         sendStr(fd, qFromUtf8("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
@@ -1137,4 +1327,572 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     }
 
     return rc == CURLE_OK && ctx.ok;
+}
+
+/* ── HLS(VOD) 实现 ─────────────────────────────────────────────── */
+
+bool VideoCache::isHlsUrl(const QString& url) const
+{
+    const QString lower = qToLower(url);
+    return qIndexOf(lower, qFromUtf8(".m3u8")) >= 0
+           || qIndexOf(lower, qFromUtf8(".m3u")) >= 0;
+}
+
+bool VideoCache::fetchHlsToMemory(const VideoCacheEntry& e, const QString& url,
+                                  QByteArray* body, QString* effectiveUrl, QString* contentType)
+{
+    *body = QByteArray();
+    *effectiveUrl = QString();
+    *contentType = QString();
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+    std::string buf;
+    curl_easy_setopt(curl, CURLOPT_URL, qToStd(url).c_str());
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlMemCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+    if (!e.userAgent.isEmpty())
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(e.userAgent).c_str());
+    struct curl_slist* hdrs = NULL;
+    if (!e.referer.isEmpty())
+        hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Referer: ") + e.referer).c_str());
+    if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    if (!e.proxy.isEmpty())
+        curl_easy_setopt(curl, CURLOPT_PROXY, qToStd(e.proxy).c_str());
+    const CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    char* eff = NULL;
+    curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff);
+    char* ct = NULL;
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &ct);
+    if (eff) *effectiveUrl = qFromUtf8(eff);
+    if (ct) *contentType = qFromUtf8(ct);
+    if (hdrs) curl_slist_free_all(hdrs);
+    curl_easy_cleanup(curl);
+    if (rc != CURLE_OK || code >= 400) return false;
+    *body = qbaFromData(buf.data(), (int)buf.size());
+    return true;
+}
+
+void VideoCache::serveHlsRequest(int fd, const QString& target,
+                                 const QString& rangeHeader, bool headOnly)
+{
+    Q_UNUSED(rangeHeader);
+    QString path = target;
+    const int qm = qIndexOf(path, qFromUtf8("?"));
+    if (qm >= 0) path = path.left(qm);
+    const QString hlsPrefix = qFromUtf8("/hls/");
+    if (qToLower(path.left(hlsPrefix.length())) != hlsPrefix) {
+        sendStr(fd, qFromUtf8("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+    }
+    const QString rest = path.mid(hlsPrefix.length());
+    const int slash = qIndexOf(rest, qFromUtf8("/"));
+    if (slash < 0) {
+        sendStr(fd, qFromUtf8("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+    }
+    const QString salt = rest.left(slash);
+    const QString subPath = rest.mid(slash + 1);
+
+    HlsSub sub;
+    VideoCacheEntry entry;
+    QString cacheDir;
+    QString prefix;
+    bool found = false;
+    pthread_mutex_lock(&m_mu);
+    if (salt == m_hlsSalt) {
+        QMap<QString, HlsSub>::Iterator it = m_hlsSubs.find(subPath);
+        if (it != m_hlsSubs.end()) {
+            sub = MAP_IT_DATA(it);
+            sub.entryKey = detachString(sub.entryKey);
+            sub.kind = detachString(sub.kind);
+            sub.url = detachString(sub.url);
+            VideoCacheEntry* e = findEntryLocked(sub.entryKey);
+            if (e) {
+                entry = *e;
+                detachEntryFields(entry);
+                e->accessedAt = nowMs();
+                prefix = itemPrefix(entry.id, entry.quality, entry.audioOnly);
+                found = true;
+            }
+        }
+        cacheDir = detachString(m_cacheDir);
+    }
+    pthread_mutex_unlock(&m_mu);
+    if (!found) {
+        sendStr(fd, qFromUtf8("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+    }
+
+    if (sub.kind == qFromUtf8("playlist"))
+        serveHlsPlaylist(fd, sub, entry, cacheDir, prefix, headOnly);
+    else
+        serveHlsResource(fd, sub, entry, cacheDir, prefix, headOnly);
+}
+
+void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEntry& entry,
+                                  const QString& cacheDir, const QString& prefix, bool headOnly)
+{
+    QByteArray bodyBytes;
+    QString effUrl;
+    QString contentType;
+    bool ok = fetchHlsToMemory(entry, sub.url, &bodyBytes, &effUrl, &contentType);
+    const QString snapPath = cacheDir + qFromUtf8("/") + prefix + qFromUtf8("_pl")
+                             + QString::number(sub.playlistId) + qFromUtf8(".m3u8");
+    if (!ok || bodyBytes.isEmpty()) {
+        const QByteArray snap = readFileAll(snapPath);
+        if (!snap.isEmpty()) {
+            bodyBytes = snap;
+            effUrl = sub.url;
+            ok = true;
+        }
+    }
+    if (!ok) {
+        sendHttpResponse(fd, 502, qFromUtf8("Bad Gateway"), qFromUtf8("text/plain"),
+                         QByteArray(), headOnly);
+        return;
+    }
+    const QString text = stripBom(QString::fromUtf8(bodyBytes));
+    if (!text.startsWith(qFromUtf8("#EXTM3U"))) {
+        sendHttpResponse(fd, 200, qFromUtf8("OK"),
+                         contentType.isEmpty() ? qFromUtf8("application/octet-stream") : contentType,
+                         bodyBytes, headOnly);
+        return;
+    }
+    const QString playlistCt = qFromUtf8("application/vnd.apple.mpegurl");
+    QStringList lines;
+    splitLines(text, lines);
+    if (hlsIsDrm(lines)) {
+        /* DRM: 原样透传, 子资源由播放器直连源站. */
+        sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qToUtf8(text), headOnly);
+        return;
+    }
+    const bool master = hlsIsMaster(lines);
+    if (!master && !hlsHasEndlist(lines)) {
+        /* live: 原样透传(只缓存 VOD). */
+        sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qToUtf8(text), headOnly);
+        return;
+    }
+    /* 原始 manifest 快照: 回源失败时回退. */
+    writeFileAtomic(snapPath, qToUtf8(text));
+
+    QString salt;
+    pthread_mutex_lock(&m_mu);
+    salt = detachString(m_hlsSalt);
+    pthread_mutex_unlock(&m_mu);
+    const QString baseLocal = qFromUtf8("http://127.0.0.1:") + QString::number(m_port)
+                              + qFromUtf8("/hls/") + salt + qFromUtf8("/") + prefix
+                              + qFromUtf8("/");
+
+    if (master) {
+        int nextPlid = 1;
+        int keyIdx = 0;
+        pthread_mutex_lock(&m_mu);
+        for (int i = 0; i < (int)lines.size(); ++i) {
+            const QString line = lines[i];
+            if (line.startsWith(qFromUtf8("#EXT-X-MEDIA:"))
+                || line.startsWith(qFromUtf8("#EXT-X-I-FRAME-STREAM-INF:"))) {
+                const QString uri = attrValue(line, qFromUtf8("URI"));
+                if (!uri.isEmpty() && !qToLower(uri).startsWith(qFromUtf8("data:"))) {
+                    const int plid = nextPlid++;
+                    const QString rel = qFromUtf8("p") + QString::number(plid) + qFromUtf8(".m3u8");
+                    lines[i] = replaceAttrValue(line, qFromUtf8("URI"), baseLocal + rel);
+                    HlsSub s;
+                    s.entryKey = sub.entryKey;
+                    s.kind = qFromUtf8("playlist");
+                    s.url = resolveUrl(effUrl, uri);
+                    s.playlistId = plid;
+                    s.index = 0;
+                    s.rangeStart = -1;
+                    s.rangeEnd = -1;
+                    m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
+                }
+                continue;
+            }
+            if (line.startsWith(qFromUtf8("#EXT-X-SESSION-KEY:"))) {
+                const QString uri = attrValue(line, qFromUtf8("URI"));
+                if (!uri.isEmpty() && qIndexOf(line, qFromUtf8("METHOD=NONE")) < 0) {
+                    const int ki = keyIdx++;
+                    const QString rel = qFromUtf8("p0/k") + QString::number(ki);
+                    lines[i] = replaceAttrValue(line, qFromUtf8("URI"), baseLocal + rel);
+                    HlsSub s;
+                    s.entryKey = sub.entryKey;
+                    s.kind = qFromUtf8("key");
+                    s.url = resolveUrl(effUrl, uri);
+                    s.playlistId = 0;
+                    s.index = ki;
+                    s.rangeStart = -1;
+                    s.rangeEnd = -1;
+                    m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
+                }
+                continue;
+            }
+            if (line.startsWith(qFromUtf8("#"))) continue;
+            if (line.isEmpty()) continue;
+            const int plid = nextPlid++;
+            const QString rel = qFromUtf8("p") + QString::number(plid) + qFromUtf8(".m3u8");
+            HlsSub s;
+            s.entryKey = sub.entryKey;
+            s.kind = qFromUtf8("playlist");
+            s.url = resolveUrl(effUrl, line);
+            s.playlistId = plid;
+            s.index = 0;
+            s.rangeStart = -1;
+            s.rangeEnd = -1;
+            m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
+            lines[i] = baseLocal + rel;
+        }
+        pthread_mutex_unlock(&m_mu);
+    } else {
+        const int plid = sub.playlistId;
+        int seq = 0;
+        int keyIdx = 0;
+        int initIdx = 0;
+        int pendingLen = -1;
+        int pendingOff = -1;
+        QString lastRangeUri;
+        qint64 lastRangeEnd = -1;
+        pthread_mutex_lock(&m_mu);
+        for (int i = 0; i < (int)lines.size(); ++i) {
+            const QString line = lines[i];
+            if (line.startsWith(qFromUtf8("#EXT-X-BYTERANGE:"))) {
+                const QString v = trimWs(line.mid(17));
+                const int at = qIndexOf(v, qFromUtf8("@"));
+                bool okLen = false;
+                if (at >= 0) {
+                    pendingLen = (int)parseI64Str(v.left(at), &okLen);
+                    pendingOff = (int)parseI64Str(v.mid(at + 1), NULL);
+                } else {
+                    pendingLen = (int)parseI64Str(v, &okLen);
+                    pendingOff = -1;
+                }
+                if (!okLen) { pendingLen = -1; pendingOff = -1; }
+                /* 去掉 tag: 每个重写后的 URI 都是独立、完整的分片. */
+                lines[i] = QString();
+                continue;
+            }
+            if (line.startsWith(qFromUtf8("#EXT-X-KEY:"))) {
+                if (qIndexOf(line, qFromUtf8("METHOD=NONE")) < 0) {
+                    const QString uri = attrValue(line, qFromUtf8("URI"));
+                    if (!uri.isEmpty() && !qToLower(uri).startsWith(qFromUtf8("data:"))) {
+                        const int ki = keyIdx++;
+                        const QString rel = qFromUtf8("p") + QString::number(plid)
+                                            + qFromUtf8("/k") + QString::number(ki);
+                        lines[i] = replaceAttrValue(line, qFromUtf8("URI"), baseLocal + rel);
+                        HlsSub s;
+                        s.entryKey = sub.entryKey;
+                        s.kind = qFromUtf8("key");
+                        s.url = resolveUrl(effUrl, uri);
+                        s.playlistId = plid;
+                        s.index = ki;
+                        s.rangeStart = -1;
+                        s.rangeEnd = -1;
+                        m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
+                    }
+                }
+                continue;
+            }
+            if (line.startsWith(qFromUtf8("#EXT-X-MAP:"))) {
+                const QString uri = attrValue(line, qFromUtf8("URI"));
+                if (!uri.isEmpty()) {
+                    const int ii = initIdx++;
+                    qint64 rs = -1;
+                    qint64 re = -1;
+                    QString l2 = line;
+                    const QString br = attrValue(line, qFromUtf8("BYTERANGE"));
+                    if (!br.isEmpty()) {
+                        const int at = qIndexOf(br, qFromUtf8("@"));
+                        bool ok1 = false;
+                        qint64 len = 0;
+                        qint64 off = 0;
+                        if (at >= 0) {
+                            len = parseI64Str(br.left(at), &ok1);
+                            off = parseI64Str(br.mid(at + 1), NULL);
+                        } else {
+                            len = parseI64Str(br, &ok1);
+                            off = 0;
+                        }
+                        if (ok1 && len > 0) { rs = off; re = off + len - 1; }
+                        /* 移除整个 BYTERANGE 属性(含前导逗号), 由代理内部处理. */
+                        const int bp = qIndexOf(l2, qFromUtf8("BYTERANGE=\""));
+                        if (bp >= 0) {
+                            int bstart = bp;
+                            int bend = qIndexOf(l2, qFromUtf8("\""), bp + 11);
+                            if (bend >= 0) {
+                                bend += 1;
+                                if (bstart > 0 && l2[bstart - 1] == QChar(',')) bstart -= 1;
+                                l2 = l2.left(bstart) + l2.mid(bend);
+                            }
+                        }
+                    }
+                    const QString rel = qFromUtf8("p") + QString::number(plid)
+                                        + qFromUtf8("/init") + QString::number(ii);
+                    lines[i] = replaceAttrValue(l2, qFromUtf8("URI"), baseLocal + rel);
+                    HlsSub s;
+                    s.entryKey = sub.entryKey;
+                    s.kind = qFromUtf8("init");
+                    s.url = resolveUrl(effUrl, uri);
+                    s.playlistId = plid;
+                    s.index = ii;
+                    s.rangeStart = rs;
+                    s.rangeEnd = re;
+                    m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
+                }
+                continue;
+            }
+            if (line.startsWith(qFromUtf8("#"))) continue;
+            if (line.isEmpty()) continue;
+            const QString uri = line;
+            qint64 rs = -1;
+            qint64 re = -1;
+            if (pendingLen >= 0) {
+                qint64 off = pendingOff;
+                if (off < 0) off = (uri == lastRangeUri && lastRangeEnd >= 0) ? lastRangeEnd : 0;
+                rs = off;
+                re = off + pendingLen - 1;
+                lastRangeUri = uri;
+                lastRangeEnd = re + 1;
+            }
+            pendingLen = -1;
+            pendingOff = -1;
+            const int sq = seq++;
+            const QString rel = qFromUtf8("p") + QString::number(plid)
+                                + qFromUtf8("/s") + QString::number(sq);
+            HlsSub s;
+            s.entryKey = sub.entryKey;
+            s.kind = qFromUtf8("segment");
+            s.url = resolveUrl(effUrl, uri);
+            s.playlistId = plid;
+            s.index = sq;
+            s.rangeStart = rs;
+            s.rangeEnd = re;
+            m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
+            lines[i] = baseLocal + rel;
+        }
+        pthread_mutex_unlock(&m_mu);
+    }
+
+    QString rewritten;
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        if (lines[i].isEmpty()) continue;
+        rewritten += lines[i];
+        rewritten += QChar('\n');
+    }
+    sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qToUtf8(rewritten), headOnly);
+}
+
+namespace {
+
+struct SegCtx {
+    int fd;
+    FILE* fp;
+    bool ok;
+    bool headersSent;
+    HeaderCtx* hdr;
+};
+
+static size_t curlSegCb(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    SegCtx* s = (SegCtx*)userdata;
+    const size_t n = size * nmemb;
+    if (!s || !s->ok) return 0;
+    if (!s->headersSent) {
+        s->headersSent = true;
+        QString resp;
+        if (s->hdr->statusCode >= 400) {
+            resp += qFromUtf8("HTTP/1.1 ") + QString::number(s->hdr->statusCode)
+                    + qFromUtf8(" Error\r\n");
+            if (s->hdr->contentLength >= 0)
+                resp += qFromUtf8("Content-Length: ")
+                        + qLL((qint64)s->hdr->contentLength) + qFromUtf8("\r\n");
+        } else {
+            resp += qFromUtf8("HTTP/1.1 200 OK\r\nContent-Type: ");
+            resp += s->hdr->contentType.isEmpty()
+                        ? qFromUtf8("application/octet-stream") : s->hdr->contentType;
+            resp += qFromUtf8("\r\n");
+        }
+        resp += qFromUtf8("Connection: close\r\n\r\n");
+        if (!sendStr(s->fd, resp)) { s->ok = false; return 0; }
+    }
+    if (s->hdr->statusCode < 400 && s->fp) {
+        if (::fwrite(ptr, 1, n, s->fp) != n) {
+            ::fclose(s->fp);
+            s->fp = NULL;
+        }
+    }
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t sn = ::send(s->fd, ptr + off, n - off, MSG_NOSIGNAL);
+        if (sn <= 0) { s->ok = false; return 0; }
+        off += (size_t)sn;
+    }
+    return n;
+}
+
+} // namespace
+
+void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEntry& entry,
+                                  const QString& cacheDir, const QString& prefix, bool headOnly)
+{
+    if (sub.kind == qFromUtf8("key")) {
+        /* key 只转发不落盘. */
+        QByteArray body;
+        QString eff;
+        QString ct;
+        if (fetchHlsToMemory(entry, sub.url, &body, &eff, &ct))
+            sendHttpResponse(fd, 200, qFromUtf8("OK"),
+                             ct.isEmpty() ? qFromUtf8("application/octet-stream") : ct,
+                             body, headOnly);
+        else
+            sendHttpResponse(fd, 502, qFromUtf8("Bad Gateway"), qFromUtf8("text/plain"),
+                             QByteArray(), headOnly);
+        return;
+    }
+
+    const int plid = sub.playlistId;
+    const int idx = sub.index;
+    const QString suffix = (sub.kind == qFromUtf8("init") ? qFromUtf8("_init") : qFromUtf8("_s"))
+                           + QString::number(idx);
+    const QString name = prefix + qFromUtf8("_v") + QString::number(plid) + suffix;
+    const QString finalPath = cacheDir + qFromUtf8("/") + name;
+    const QString mapPrefix = prefix + qFromUtf8("_v") + QString::number(plid);
+
+    bool hit = false;
+    pthread_mutex_lock(&m_mu);
+    {
+        std::vector<unsigned char> bits;
+        int bc = 0;
+        readMapLocked(mapPrefix, bits, bc);
+        hit = (idx >= 0 && idx < bc && hasBlock(bits, idx)) && fileExists(finalPath);
+    }
+    pthread_mutex_unlock(&m_mu);
+
+    if (hit) {
+        FILE* rfp = ::fopen(qToStd(finalPath).c_str(), "rb");
+        if (rfp) {
+            ::fseek(rfp, 0, SEEK_END);
+            long sz = ::ftell(rfp);
+            ::fseek(rfp, 0, SEEK_SET);
+            if (sz < 0) sz = 0;
+            QString resp = qFromUtf8("HTTP/1.1 200 OK\r\n"
+                                     "Content-Type: application/octet-stream\r\n"
+                                     "Accept-Ranges: bytes\r\nContent-Length: ");
+            resp += qLL((qint64)sz) + qFromUtf8("\r\nConnection: close\r\n\r\n");
+            if (sendStr(fd, resp) && !headOnly) {
+                char buf[65536];
+                size_t rn;
+                while ((rn = ::fread(buf, 1, sizeof(buf), rfp)) > 0) {
+                    if (!sendAll(fd, buf, rn)) break;
+                }
+            }
+            ::fclose(rfp);
+            return;
+        }
+    }
+
+    /* miss: 回源, 边发边写 tmp, 成功后 rename + 标记. */
+    const QString tmpPath = cacheDir + qFromUtf8("/tmp/") + name
+                            + qFromUtf8(".part.") + qLL((qint64)pthread_self());
+    FILE* fp = ::fopen(qToStd(tmpPath).c_str(), "wb");
+    const bool canCache = (fp != NULL);
+
+    HeaderCtx hdr;
+    hdr.contentLength = -1;
+    hdr.rangeStart = -1;
+    hdr.rangeEnd = -1;
+    hdr.rangeTotal = -1;
+    hdr.statusCode = 0;
+    SegCtx sctx;
+    sctx.fd = fd;
+    sctx.fp = fp;
+    sctx.ok = true;
+    sctx.headersSent = false;
+    sctx.hdr = &hdr;
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        if (fp) ::fclose(fp);
+        ::remove(qToStd(tmpPath).c_str());
+        sendHttpResponse(fd, 502, qFromUtf8("Bad Gateway"), qFromUtf8("text/plain"),
+                         QByteArray(), headOnly);
+        return;
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, qToStd(sub.url).c_str());
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curlHeaderCb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hdr);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlSegCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
+    if (headOnly) curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    if (!entry.userAgent.isEmpty())
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(entry.userAgent).c_str());
+    struct curl_slist* hdrs = NULL;
+    if (!entry.referer.isEmpty())
+        hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Referer: ") + entry.referer).c_str());
+    if (sub.rangeStart >= 0)
+        hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Range: bytes=")
+                                             + qLL(sub.rangeStart) + qFromUtf8("-")
+                                             + qLL(sub.rangeEnd)).c_str());
+    if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    if (!entry.proxy.isEmpty())
+        curl_easy_setopt(curl, CURLOPT_PROXY, qToStd(entry.proxy).c_str());
+
+    const CURLcode rc = curl_easy_perform(curl);
+    if (hdrs) curl_slist_free_all(hdrs);
+    if (fp) { ::fflush(fp); ::fclose(fp); fp = NULL; }
+    curl_easy_cleanup(curl);
+
+    if (headOnly && !sctx.headersSent && hdr.statusCode > 0) {
+        QString resp = qFromUtf8("HTTP/1.1 ") + QString::number(hdr.statusCode)
+                       + qFromUtf8(" Error\r\n");
+        if (hdr.contentLength >= 0)
+            resp += qFromUtf8("Content-Length: ") + qLL((qint64)hdr.contentLength)
+                    + qFromUtf8("\r\n");
+        resp += qFromUtf8("Connection: close\r\n\r\n");
+        sendStr(fd, resp);
+    }
+    if (!sctx.headersSent)
+        sendStr(fd, qFromUtf8("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+
+    if (!headOnly && canCache && rc == CURLE_OK && sctx.ok && hdr.statusCode < 400
+        && (hdr.statusCode == 200 || hdr.statusCode == 206)
+        && (sub.rangeStart < 0 || hdr.statusCode == 206)
+        && ::rename(qToStd(tmpPath).c_str(), qToStd(finalPath).c_str()) == 0) {
+        pthread_mutex_lock(&m_mu);
+        VideoCacheEntry* ce = findEntryLocked(sub.entryKey);
+        std::vector<unsigned char> bits;
+        int bc = 0;
+        readMapLocked(mapPrefix, bits, bc);
+        const int newBc = (idx + 1 > bc) ? idx + 1 : bc;
+        if ((int)bits.size() < (newBc + 7) / 8) bits.resize((size_t)((newBc + 7) / 8), 0);
+        setBlock(bits, idx);
+        writeMapLocked(mapPrefix, bits, newBc);
+        struct stat st2;
+        const qint64 fsz = (::stat(qToStd(finalPath).c_str(), &st2) == 0)
+                               ? (qint64)st2.st_size : 0;
+        if (ce) {
+            ce->cachedSize += fsz;
+            ce->accessedAt = nowMs();
+        }
+        m_usedBytes += fsz;
+        saveIndexLocked();
+        evictIfNeededLocked(0);
+        pthread_mutex_unlock(&m_mu);
+    } else {
+        ::remove(qToStd(tmpPath).c_str());
+    }
 }

@@ -74,6 +74,26 @@ private:
     bool hasBlock(const std::vector<unsigned char>& bits, int block) const;
     void setBlock(std::vector<unsigned char>& bits, int block);
 
+    /* ── HLS(VOD) ── */
+    struct HlsSub {
+        QString entryKey;
+        QString kind;      /* playlist/segment/key/init */
+        QString url;
+        int playlistId;
+        int index;
+        qint64 rangeStart; /* -1: 无 */
+        qint64 rangeEnd;
+    };
+    bool isHlsUrl(const QString& url) const;
+    void serveHlsRequest(int fd, const QString& target,
+                         const QString& rangeHeader, bool headOnly);
+    void serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEntry& entry,
+                          const QString& cacheDir, const QString& prefix, bool headOnly);
+    void serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEntry& entry,
+                          const QString& cacheDir, const QString& prefix, bool headOnly);
+    bool fetchHlsToMemory(const VideoCacheEntry& e, const QString& url,
+                          QByteArray* body, QString* effectiveUrl, QString* contentType);
+
     static void* serverThreadMain(void* arg);
     static void* connThreadMain(void* arg);
     void serverLoop();
@@ -104,6 +124,8 @@ private:
     QMap<QString, VideoCacheEntry> m_entries; /* key=id|quality|av/ao */
     QMap<QString, QString> m_tokens;          /* token -> key */
     QMap<QString, QString> m_tokenUrls;        /* token -> current origin url */
+    QMap<QString, HlsSub> m_hlsSubs;          /* <prefix>/<rel> -> 子资源(内存) */
+    QString m_hlsSalt;                        /* 进程内随机盐, 防本机枚举 */
     int m_nextToken;
 };
 
