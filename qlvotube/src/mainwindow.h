@@ -92,6 +92,7 @@ private slots:
     void onDownloadCurrent();
     void onAudioOnlyMenu();
     void onAudioOnlyToggled(bool on);
+    void onPlaybarAuthorClicked();
     void onVideoActivated(const QString& id);
     void onAuthorActivated(const QString& uid);
     void onUserBackRequested();
@@ -248,6 +249,7 @@ private:
     void setupVideoProviders();
     void loadVideoPage(int page);
     void loadUserPage(int page);          /* 作者页(复用视频网格) */
+    void setPlaybarAuthor(const QString& uid);   /* 播放条作者入口状态 */
     void playVideoAt(int index);
     void replayCurrent();        // 按当前模式重播视频/argv/曲目(从头)
     void enterVideoMode(int index);      /* 网格 → 播放队列 */
@@ -337,6 +339,7 @@ private:
     QString m_userPrevChip;
     bool m_userPrevIsSearch = false;
     QString m_userPrevKw;
+    QString m_curPlayUid;                 /* 当前播放视频作者 uid(空=无入口) */
     CxVideoInfo m_videoInfo;      /* M7:最近一次播放信息(详情弹窗) */
     QString m_curQuality;         /* M7:实际档位 */
     QString m_curRequested;       /* M7:请求档位 */

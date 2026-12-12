@@ -26,6 +26,9 @@ public:
     void setAutoSkipUnplayable(bool on); /* 无法播放时自动下一条 */
     void setAudioOnly(bool on);
     bool isAudioOnly() const { return m_audioOnly; }
+    /* 作者名可点(仅视频模式且有 uid) */
+    void setAuthorClickable(bool on);
+    bool isAuthorClickable() const { return m_authorClickable; }
     /* 下载进度 pie:0-100 / -1 未定 / -2 失败 / 100 完成(短暂留痕后隐) */
     void setDownloadState(int pct);
     /* 缓冲信息:比例=已缓冲字节/后端上限;秒数/字节/速度同刷新;常驻显示 */
@@ -59,6 +62,7 @@ signals:
     void shuffleClicked();
     void autoSkipUnplayableClicked();
     void audioOnlyToggled(bool on);
+    void authorClicked();   // 点作者名 → 作者页
 
 protected:
     void paintEvent(QPaintEvent* e);
@@ -76,7 +80,7 @@ private slots:
 private:
     enum Hit { HitNone, HitPrev, HitPlay, HitNext, HitProgress,
                HitVol, HitRate, HitRotate, HitEq, HitShot, HitSub, HitDownload, HitBuffered,
-               HitRepeat, HitShuffle, HitAutoSkipUnplayable, HitSubLine, HitAudioOnly };
+               HitRepeat, HitShuffle, HitAutoSkipUnplayable, HitSubLine, HitAudioOnly, HitAuthor };
     void setProgressFromX(int x);
     QRect coverRect() const;
     QRect titleRect() const;
@@ -94,6 +98,7 @@ private:
     QRect shuffleRect() const;
     QRect autoSkipUnplayableRect() const;
     QRect audioOnlyRect() const;
+    QRect authorRect() const;
     QRect subtitleLineRect() const;
     QRect downloadRect() const;
     QRect bufferedRect() const;
@@ -113,6 +118,7 @@ private:
     bool m_shuffle;
     bool m_autoSkipUnplayable;
     bool m_audioOnly;
+    bool m_authorClickable;
     int m_dlPct;                         /* -1 未定 / 0-100 / -2 失败 */
     bool m_dlVisible;
     long m_bufferedMs;                   /* 已缓冲总时长(ms),0=未知 */

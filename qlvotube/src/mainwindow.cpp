@@ -750,6 +750,8 @@ void MainWindow::buildCentralWidget()
                          this, SLOT(onAutoSkipUnplayableClicked()));
         QObject::connect(playerBar, SIGNAL(audioOnlyToggled(bool)),
                          this, SLOT(onAudioOnlyToggled(bool)));
+        QObject::connect(playerBar, SIGNAL(authorClicked()),
+                         this, SLOT(onPlaybarAuthorClicked()));
         QObject::connect(playerBar, SIGNAL(rateChanged(double)),
                          this, SLOT(onRateChanged(double)));
         QObject::connect(playerBar, SIGNAL(rateMenuRequested(const QPoint&)),
@@ -1250,6 +1252,7 @@ void MainWindow::showTrackStub(int playlistId, int trackIndex)
     m_curPlaylistId = playlistId;
     m_curTrackIndex = trackIndex;
     playerBar->setTrack(t);
+    setPlaybarAuthor(QString());   /* 音乐模式无作者页 */
     queuePanel->setCurrentTrack(t);
     queuePanel->setQueue(pl->tracks, trackIndex);
     sideNav->setCurrentPlaylist(playlistId);
@@ -1372,6 +1375,7 @@ void MainWindow::playArgvAt(int idx)
     t.ncmId = 0;
     t.albumId = 0;
     if (playerBar) playerBar->setTrack(t);
+    setPlaybarAuthor(QString());
     qSetWindowTitle(this, t.title);
     m_curPlaylistId = -1;   /* argv 模式:库列表索引无效 */
     tryPlayTrack(t);
@@ -1393,6 +1397,7 @@ void MainWindow::onQaAutoplay()
     t.ncmId = 0;
     t.albumId = 0;
     if (playerBar) playerBar->setTrack(t);
+    setPlaybarAuthor(QString());
     tryPlayTrack(t);
     startQaTimeline();
 }
@@ -2083,6 +2088,7 @@ void MainWindow::onAuthorActivated(const QString& uid)
     m_userPrevChip = m_gridChip;
     m_userPrevIsSearch = m_gridIsSearch;
     m_userPrevKw = m_gridSearchKw;
+    switchToPlayerView(false);   /* 从播放页点作者也回到列表进入作者页 */
     m_userMode = true;
     m_userUid = uid;
     m_userName = uid;
@@ -2123,6 +2129,19 @@ void MainWindow::onUserBackRequested()
     m_gridSearchKw = m_userPrevKw;
     m_gridPage = 1;
     loadVideoPage(1);
+}
+
+/* 播放条作者名 → 作者页;音乐/本地等无 uid 时不响应. */
+void MainWindow::onPlaybarAuthorClicked()
+{
+    if (m_curPlayUid.isEmpty()) return;
+    onAuthorActivated(m_curPlayUid);
+}
+
+void MainWindow::setPlaybarAuthor(const QString& uid)
+{
+    m_curPlayUid = uid;
+    if (playerBar) playerBar->setAuthorClickable(!uid.isEmpty());
 }
 
 void MainWindow::onVideoActivated(const QString& id)
@@ -2270,6 +2289,13 @@ void MainWindow::playVideoAt(int index)
     m_playSource = SrcVideoQueue;
     m_netRecoverPos = -1;
     const QString id = m_videoIds[index];
+    /* 播放条作者入口: local/livetv 无 uid → 清空 */
+    {
+        QString uid;
+        for (size_t k = 0; k < m_videoCards.size(); ++k)
+            if (m_videoCards[k].id == id) { uid = m_videoCards[k].uid; break; }
+        setPlaybarAuthor(uid);
+    }
 
     /* 本地视频旁路:直接播放本地路径,不走 provider resolve/不网络请求 */
     if (id.startsWith(qFromUtf8("local:"))) {
@@ -3159,13 +3185,19 @@ static int cxShowMenu(QWidget* parent, const QPoint& pos,
 
 /* 播放器右键菜单:主项 + “旋转”子菜单。
  * 返回:0 视频详情,1 复制直链,2 浏览器打开,10..13 旋转子项,-1 取消 */
-static int cxShowPlayerMenu(QWidget* parent, const QPoint& pos)
+static int cxShowPlayerMenu(QWidget* parent, const QPoint& pos,
+                            bool canFav, bool isFav, bool canAuthor)
 {
 #ifdef QT3_BUILD
     QPopupMenu m(parent);
     m.insertItem(qFromUtf8("视频详情…"), 1);
     m.insertItem(qFromUtf8("复制直链地址(会过期)"), 2);
     m.insertItem(qFromUtf8("在浏览器打开"), 3);
+    m.insertSeparator();
+    if (canFav)
+        m.insertItem(isFav ? qFromUtf8("取消收藏视频") : qFromUtf8("收藏视频"), 4);
+    m.insertItem(qFromUtf8("打开评论"), 5);
+    if (canAuthor) m.insertItem(qFromUtf8("作者信息"), 6);
     m.insertSeparator();
     QPopupMenu* sub = new QPopupMenu(&m);   /* 归 m 所有,exec 后随 m 析构 */
     sub->insertItem(qFromUtf8("顺时针旋转 90°"), 11);
@@ -3183,6 +3215,11 @@ static int cxShowPlayerMenu(QWidget* parent, const QPoint& pos)
     QAction* a1 = m.addAction(qFromUtf8("复制直链地址(会过期)"));
     QAction* a2 = m.addAction(qFromUtf8("在浏览器打开"));
     m.addSeparator();
+    QAction* af = canFav
+        ? m.addAction(isFav ? qFromUtf8("取消收藏视频") : qFromUtf8("收藏视频")) : 0;
+    QAction* ac = m.addAction(qFromUtf8("打开评论"));
+    QAction* aa = canAuthor ? m.addAction(qFromUtf8("作者信息")) : 0;
+    m.addSeparator();
     QMenu* sub = m.addMenu(qFromUtf8("旋转"));
     QAction* r0 = sub->addAction(qFromUtf8("顺时针旋转 90°"));
     QAction* r1 = sub->addAction(qFromUtf8("逆时针旋转 90°"));
@@ -3193,6 +3230,9 @@ static int cxShowPlayerMenu(QWidget* parent, const QPoint& pos)
     if (sel == a0) return 0;
     if (sel == a1) return 1;
     if (sel == a2) return 2;
+    if (af && sel == af) return 3;
+    if (sel == ac) return 4;
+    if (aa && sel == aa) return 5;
     if (sel == r0) return 10;
     if (sel == r1) return 11;
     if (sel == r2) return 12;
@@ -3375,7 +3415,25 @@ void MainWindow::openSubtitleList()
 /* 播放器右键:视频详情 / 复制直链 / 浏览器打开 */
 void MainWindow::onPlayerContextMenu(const QPoint& globalPos)
 {
-    const int sel = cxShowPlayerMenu(this, globalPos);
+    const QString id = m_curPlayId;
+    VideoCard card;
+    bool hasCard = false;
+    for (size_t i = 0; i < m_videoCards.size(); ++i) {
+        if (m_videoCards[i].id == id) { card = m_videoCards[i]; hasCard = true; break; }
+    }
+    QString favProvider;
+    if (m_favMode) {
+        std::vector<FavVideo> favs;
+        fav_store::load(&favs);
+        for (size_t i = 0; i < favs.size(); ++i)
+            if (favs[i].id == id) { favProvider = favs[i].provider; break; }
+    } else if (m_curProv) {
+        favProvider = m_curProv->id();
+    }
+    const bool canFav = m_videoMode && hasCard && !favProvider.isEmpty();
+    const bool isFav = canFav && fav_store::contains(favProvider, id);
+    const bool canAuthor = m_videoMode && !m_curPlayUid.isEmpty();
+    const int sel = cxShowPlayerMenu(this, globalPos, canFav, isFav, canAuthor);
     if (sel == 0) {
         applyVideoInfo();
         VideoInfoDialog dlg(m_videoInfo, this);
@@ -3392,6 +3450,27 @@ void MainWindow::onPlayerContextMenu(const QPoint& globalPos)
         else
             SharedStatusBar::instance()->showMessage(
                 qFromUtf8("该源未提供网页地址"), 3000);
+    } else if (sel == 3) {
+        if (isFav) {
+            fav_store::remove(favProvider, id);
+            SharedStatusBar::instance()->showMessage(qFromUtf8("已取消收藏"), 2000);
+            if (m_favMode) loadFavorites();
+        } else {
+            FavVideo v;
+            v.provider = favProvider;
+            v.id = card.id;
+            v.title = card.title;
+            v.author = card.author;
+            v.cover = card.cover;
+            v.durationMs = card.durationMs;
+            v.webUrl = card.webUrl;
+            fav_store::addOrUpdate(v);
+            SharedStatusBar::instance()->showMessage(qFromUtf8("已收藏"), 2000);
+        }
+    } else if (sel == 4) {
+        if (!id.isEmpty()) openComments(id);
+    } else if (sel == 5) {
+        onAuthorActivated(m_curPlayUid);
     } else if (sel == 10) {
         applyRotation((m_rotation + 90) % 360);
     } else if (sel == 11) {
@@ -5232,6 +5311,15 @@ void MainWindow::restoreQueueSnapshot()
     if (playerBar) {
         playerBar->setTrack(m_videoQueue[m_videoIdx]);
         playerBar->setPlaying(false);      /* 摆好但不播(qlmusic 一致) */
+    }
+    {
+        QString uid;
+        for (size_t k = 0; k < m_videoCards.size(); ++k)
+            if (m_videoCards[k].id == m_videoIds[m_videoIdx]) {
+                uid = m_videoCards[k].uid;
+                break;
+            }
+        setPlaybarAuthor(uid);
     }
     m_curWebUrl = QString();
     for (size_t i = 0; i < cards.size(); ++i)
