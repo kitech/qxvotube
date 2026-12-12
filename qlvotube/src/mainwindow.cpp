@@ -1534,9 +1534,16 @@ void MainWindow::setupVideoProviders()
     for (int i = 0; i < m_providers.size(); ++i) {
         m_providers[i]->setProxy(pc);
         ids.append(m_providers[i]->id());
-        siteTips.append(m_providers[i]->supportsSeparateAv()
-                            ? qFromUtf8("音频视频分开下载：是")
-                            : qFromUtf8("音频视频分开下载：否"));
+        QString tip = m_providers[i]->supportsSeparateAv()
+                          ? qFromUtf8("音频视频分开下载：是")
+                          : qFromUtf8("音频视频分开下载：否");
+        tip += qFromUtf8("\nHLS：");
+        tip += m_providers[i]->supportsHls() ? qFromUtf8("是") : qFromUtf8("否");
+        siteTips.append(tip);
+        fprintf(stderr, "[QLVOTUBE][provider] id=%s separateAV=%s hls=%s\n",
+                qToUtf8(m_providers[i]->id()).data(),
+                m_providers[i]->supportsSeparateAv() ? "yes" : "no",
+                m_providers[i]->supportsHls() ? "yes" : "no");
     }
     applyBilibiliCredentials(Config::value(qFromUtf8("bilibili.cookie")));
     applyRetvCredentials();
@@ -2238,9 +2245,10 @@ void MainWindow::playVideoAt(int index)
                     || k == qFromUtf8("opus") || k == qFromUtf8("aac")
                     || qIndexOf(k, qFromUtf8("audio")) >= 0;
                 fprintf(stderr,
-                        "[QLVOTUBE][audio-only] play provider=%s supportsSep=%d kind=%s audioLike=%d url=%s\n",
+                        "[QLVOTUBE][audio-only] play provider=%s supportsSep=%d hls=%d kind=%s audioLike=%d url=%s\n",
                         m_curProv ? qToUtf8(m_curProv->id()).data() : "",
                         (m_curProv && m_curProv->supportsSeparateAv()) ? 1 : 0,
+                        (m_curProv && m_curProv->supportsHls()) ? 1 : 0,
                         qToUtf8(st.kind).data(), looksAudio ? 1 : 0, qToUtf8(st.url).data());
             }
             ev->text = st.url;
@@ -3412,9 +3420,10 @@ void MainWindow::onDownloadCurrent()
                 || k == qFromUtf8("opus") || k == qFromUtf8("aac")
                 || qIndexOf(k, qFromUtf8("audio")) >= 0;
             fprintf(stderr,
-                    "[QLVOTUBE][audio-only] download mode=%d provider=%s supportsSep=%d kind=%s quality=%s audioLike=%d url=%s\n",
+                    "[QLVOTUBE][audio-only] download mode=%d provider=%s supportsSep=%d hls=%d kind=%s quality=%s audioLike=%d url=%s\n",
                     audioOnly ? 1 : 0, qToUtf8(pid).data(),
                     p->supportsSeparateAv() ? 1 : 0,
+                    p->supportsHls() ? 1 : 0,
                     qToUtf8(stPick.kind).data(), qToUtf8(stPick.quality).data(),
                     looksAudio ? 1 : 0, qToUtf8(url).data());
         }
@@ -4105,9 +4114,10 @@ void MainWindow::onPlayerError(int code, const QString& msg)
                             || k == qFromUtf8("opus") || k == qFromUtf8("aac")
                             || qIndexOf(k, qFromUtf8("audio")) >= 0;
                         fprintf(stderr,
-                                "[QLVOTUBE][audio-only] fallback provider=%s supportsSep=%d kind=%s audioLike=%d url=%s\n",
+                                "[QLVOTUBE][audio-only] fallback provider=%s supportsSep=%d hls=%d kind=%s audioLike=%d url=%s\n",
                                 p ? qToUtf8(p->id()).data() : "",
                                 (p && p->supportsSeparateAv()) ? 1 : 0,
+                                (p && p->supportsHls()) ? 1 : 0,
                                 qToUtf8(st.kind).data(), looksAudio ? 1 : 0, qToUtf8(st.url).data());
                     }
                     fprintf(stderr, "[QLVOTUBE][playback] fallback success: new_url=%s\n",

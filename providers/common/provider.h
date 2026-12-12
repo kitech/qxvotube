@@ -76,6 +76,8 @@ public:
     virtual QString lastRequestUrl() const { return QString(); }
     /* 站点是否提供音视频分离流(下载需分别取视频/音频再合流)。 */
     virtual bool supportsSeparateAv() const { return false; }
+    /* 站点是否可能返回/使用 HLS(m3u8) 流(用于诊断/tooltip)。 */
+    virtual bool supportsHls() const { return false; }
 
     // ── 发现(游客即可) ──
     virtual void search(const QString& kw, int page, SearchCb) = 0;

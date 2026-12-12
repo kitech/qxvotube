@@ -25,6 +25,7 @@ public:
     QString id() const override { return qFromUtf8("retv"); }
     QString lastRequestUrl() const override { return m_net.lastUrl(); }
     bool supportsSeparateAv() const override { return false; }
+    bool supportsHls() const override { return true; }
 
     void search(const QString& kw, int page, SearchCb cb) override;
     void homeFeed(int page, SearchCb cb) override;
