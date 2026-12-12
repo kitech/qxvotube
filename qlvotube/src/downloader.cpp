@@ -5,9 +5,7 @@
 #include <qdir.h>
 #include <qfile.h>
 #include <qprocess.h>
-#ifdef QT3_BUILD
 #include <qstringlist.h>
-#endif
 #include <stdio.h>
 
 namespace {
@@ -40,7 +38,8 @@ static QString downloadDirDefault()
 } // namespace
 
 Downloader::Downloader(QObject* parent)
-    : QObject(parent), m_proc(0), m_durMs(0), m_lastPct(-1), m_audioOnly(false)
+    : QObject(parent), m_proc(0), m_durMs(0), m_lastPct(-1), m_audioOnly(false),
+      m_inputSawVideo(false), m_inputSawAudio(false)
 {
 }
 
@@ -82,6 +81,8 @@ bool Downloader::start(const QString& url, const QString& title, long durationMs
     m_lastPct = -1;
     m_errTail = QString();
     m_audioOnly = audioOnly;
+    m_inputSawVideo = false;
+    m_inputSawAudio = false;
     m_onPct = onPct;
     m_onDone = onDone;
 
@@ -153,6 +154,37 @@ void Downloader::emitPct(int pct)
     if (m_onPct) m_onPct(pct);
 }
 
+static void probeStreamsLocal(const QString& path, bool* hasVideo, bool* hasAudio, bool* ok)
+{
+    if (hasVideo) *hasVideo = false;
+    if (hasAudio) *hasAudio = false;
+    if (ok) *ok = false;
+#ifndef QT3_BUILD
+    QStringList args;
+    args << qFromUtf8("ffprobe")
+         << qFromUtf8("-v") << qFromUtf8("error")
+         << qFromUtf8("-show_entries") << qFromUtf8("stream=codec_type")
+         << qFromUtf8("-of") << qFromUtf8("default=nw=1:nk=1")
+         << path;
+    QProcess p;
+    p.start(args.first(), args.mid(1));
+    if (!p.waitForFinished(5000)) {
+        p.kill();
+        return;
+    }
+    const QByteArray out = p.readAllStandardOutput() + p.readAllStandardError();
+    const QString txt = QString::fromLocal8Bit(out);
+    const QStringList lines = txt.split(QChar('\n'));
+    for (int i = 0; i < (int)lines.size(); ++i) {
+        const QString line = qToLower(qTrim(lines[i]));
+        if (line == qFromUtf8("video")) { if (hasVideo) *hasVideo = true; if (ok) *ok = true; }
+        else if (line == qFromUtf8("audio")) { if (hasAudio) *hasAudio = true; if (ok) *ok = true; }
+    }
+#else
+    (void)path;
+#endif
+}
+
 void Downloader::onProgressData()
 {
     if (m_proc == 0) return;
@@ -168,6 +200,11 @@ void Downloader::onProgressData()
         const QString e = QString::fromUtf8(err);
         m_errTail += e;
         if (m_errTail.length() > 2000) m_errTail = m_errTail.right(2000);
+        /* 运行时自验证:从 ffmpeg 日志识别输入流是否含视频/音频 */
+        if (qIndexOf(e, qFromUtf8("Video:")) >= 0)
+            m_inputSawVideo = true;
+        if (qIndexOf(e, qFromUtf8("Audio:")) >= 0)
+            m_inputSawAudio = true;
     }
     if (buf.isEmpty()) return;
     const QString txt = QString::fromUtf8(buf);
@@ -217,10 +254,33 @@ void Downloader::onExited()
 
 void Downloader::finish(bool ok, const QString& err)
 {
+    QString verifyMsg;
+    if (ok && m_audioOnly) {
+        bool outHasVideo = false;
+        bool outHasAudio = false;
+        bool probeOk = false;
+        probeStreamsLocal(m_out, &outHasVideo, &outHasAudio, &probeOk);
+        if (m_inputSawVideo)
+            verifyMsg = qFromUtf8("验证:输入含视频流(合流源抽音,可能已下载视频数据)");
+        else if (m_inputSawAudio)
+            verifyMsg = qFromUtf8("验证:输入未见视频流,仅见音频流");
+        else
+            verifyMsg = qFromUtf8("验证:未从ffmpeg日志识别到输入流类型");
+        if (probeOk) {
+            if (outHasVideo)
+                verifyMsg += qFromUtf8(";输出含视频(异常)");
+            else if (outHasAudio)
+                verifyMsg += qFromUtf8(";输出仅音频");
+            else
+                verifyMsg += qFromUtf8(";输出流类型未知");
+        }
+        fprintf(stderr, "[QLVOTUBE][audio-only-verify] %s out=%s\n",
+                qToUtf8(verifyMsg).data(), qToUtf8(m_out).data());
+    }
     if (m_onDone) {
         DoneFn cb = m_onDone;
         m_onDone = DoneFn();
         m_onPct = ProgressFn();
-        cb(ok, m_out, err);
+        cb(ok, m_out, verifyMsg.isEmpty() ? err : (err.isEmpty() ? verifyMsg : (err + qFromUtf8(" | ") + verifyMsg)));
     }
 }

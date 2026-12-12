@@ -48,6 +48,8 @@ private:
     QString m_out;
     QString m_errTail;
     bool m_audioOnly;
+    bool m_inputSawVideo;
+    bool m_inputSawAudio;
     ProgressFn m_onPct;
     DoneFn m_onDone;
 };

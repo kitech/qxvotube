@@ -2231,6 +2231,18 @@ void MainWindow::playVideoAt(int index)
             m_skipGuardId = QString();
             m_resolveRetryId = QString();
             const qxv::Stream& st = pickStreamForMode(pr, audioOnlyResolve);
+            if (audioOnlyResolve) {
+                const QString k = qToLower(st.kind);
+                const bool marked = qMapValue(st.extra, qFromUtf8("audioOnly"), QVariant(false)).toBool();
+                const bool looksAudio = marked || k == qFromUtf8("audio") || k == qFromUtf8("m4a")
+                    || k == qFromUtf8("opus") || k == qFromUtf8("aac")
+                    || qIndexOf(k, qFromUtf8("audio")) >= 0;
+                fprintf(stderr,
+                        "[QLVOTUBE][audio-only] play provider=%s supportsSep=%d kind=%s audioLike=%d url=%s\n",
+                        m_curProv ? qToUtf8(m_curProv->id()).data() : "",
+                        (m_curProv && m_curProv->supportsSeparateAv()) ? 1 : 0,
+                        qToUtf8(st.kind).data(), looksAudio ? 1 : 0, qToUtf8(st.url).data());
+            }
             ev->text = st.url;
             ev->referer = qMapValue(st.extra, qFromUtf8("referer"),
                                     qMapValue(st.extra, qFromUtf8("Referer"),
@@ -3393,6 +3405,19 @@ void MainWindow::onDownloadCurrent()
         const qxv::Stream& stPick = pickStreamForMode(pr, audioOnly);
         QString url = stPick.url;
         const QString pid = p->id();
+        {
+            const QString k = qToLower(stPick.kind);
+            const bool marked = qMapValue(stPick.extra, qFromUtf8("audioOnly"), QVariant(false)).toBool();
+            const bool looksAudio = marked || k == qFromUtf8("audio") || k == qFromUtf8("m4a")
+                || k == qFromUtf8("opus") || k == qFromUtf8("aac")
+                || qIndexOf(k, qFromUtf8("audio")) >= 0;
+            fprintf(stderr,
+                    "[QLVOTUBE][audio-only] download mode=%d provider=%s supportsSep=%d kind=%s quality=%s audioLike=%d url=%s\n",
+                    audioOnly ? 1 : 0, qToUtf8(pid).data(),
+                    p->supportsSeparateAv() ? 1 : 0,
+                    qToUtf8(stPick.kind).data(), qToUtf8(stPick.quality).data(),
+                    looksAudio ? 1 : 0, qToUtf8(url).data());
+        }
         QString referer = qFromUtf8("https://www.douyin.com/");
         if (pid == qFromUtf8("bilibili"))
             referer = qFromUtf8("https://www.bilibili.com/");
@@ -3418,10 +3443,12 @@ void MainWindow::onDownloadCurrent()
             },
             [this](bool ok2, const QString& path, const QString& err) {
                 if (playerBar) playerBar->setDownloadState(ok2 ? 100 : -2);
-                if (ok2)
-                    SharedStatusBar::instance()->showMessage(
-                        qFromUtf8("下载完成: %1").arg(path), 5000);
-                else
+                if (ok2) {
+                    const QString msg = err.isEmpty()
+                        ? qFromUtf8("下载完成: %1").arg(path)
+                        : qFromUtf8("下载完成: %1 (%2)").arg(path).arg(err);
+                    SharedStatusBar::instance()->showMessage(msg, 7000);
+                } else
                     SharedStatusBar::instance()->showMessageTyped(
                         qFromUtf8("下载失败: %1").arg(err), StatusError, 6000);
             }, QString(), referer, ua, proxy, audioOnly);
@@ -4050,7 +4077,7 @@ void MainWindow::onPlayerError(int code, const QString& msg)
                 qFromUtf8("播放失败，正在尝试换源…"), StatusInfo, 5000);
             qxv::VideoProvider* p = m_curProv;
             p->resolvePlaybackFallback(failedId, failedUrl, 1,
-                [this, failedId, failedUrl, gen, idx](const qxv::Result& r,
+                [this, failedId, failedUrl, gen, idx, p](const qxv::Result& r,
                                                       const qxv::PlayResult& pr) {
                     if (m_gridGen != gen || m_curPlayId != failedId) {
                         fprintf(stderr, "[QLVOTUBE][playback] fallback ignored (stale) id=%s\n",
@@ -4071,6 +4098,18 @@ void MainWindow::onPlayerError(int code, const QString& msg)
                         return;
                     }
                     const qxv::Stream& st = pickStreamForMode(pr, m_audioOnly);
+                    if (m_audioOnly) {
+                        const QString k = qToLower(st.kind);
+                        const bool marked = qMapValue(st.extra, qFromUtf8("audioOnly"), QVariant(false)).toBool();
+                        const bool looksAudio = marked || k == qFromUtf8("audio") || k == qFromUtf8("m4a")
+                            || k == qFromUtf8("opus") || k == qFromUtf8("aac")
+                            || qIndexOf(k, qFromUtf8("audio")) >= 0;
+                        fprintf(stderr,
+                                "[QLVOTUBE][audio-only] fallback provider=%s supportsSep=%d kind=%s audioLike=%d url=%s\n",
+                                p ? qToUtf8(p->id()).data() : "",
+                                (p && p->supportsSeparateAv()) ? 1 : 0,
+                                qToUtf8(st.kind).data(), looksAudio ? 1 : 0, qToUtf8(st.url).data());
+                    }
                     fprintf(stderr, "[QLVOTUBE][playback] fallback success: new_url=%s\n",
                             qToUtf8(st.url).data());
                     ev->text = st.url;
