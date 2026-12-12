@@ -1,0 +1,1016 @@
+#include "videocache.h"
+
+#include "config.h"
+#include "qlcompat34.h"
+
+#include <qfile.h>
+
+#include <curl/curl.h>
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+namespace {
+
+static QString trimWs(const QString& s)
+{
+#ifdef QT3_BUILD
+    return s.stripWhiteSpace();
+#else
+    return s.trimmed();
+#endif
+}
+
+static char latin1Of(QChar c)
+{
+#ifdef QT3_BUILD
+    return c.latin1();
+#else
+    return c.toLatin1();
+#endif
+}
+
+#ifdef QT3_BUILD
+#define MAP_IT_DATA(it) (it).data()
+#else
+#define MAP_IT_DATA(it) (it).value()
+#endif
+static QString qLL(qint64 v){ char b[64]; sprintf(b,"%lld",(long long)v); return QString::fromLatin1(b); }
+static QString metaSafe(const QString& s) {
+    QString r = s;
+    r.replace(QChar('\t'), QChar(' '));
+    r.replace(QChar('\n'), QChar(' '));
+    r.replace(QChar('\r'), QChar(' '));
+    return r;
+}
+
+static qint64 nowMs()
+{
+    return (qint64)time(NULL) * 1000;
+}
+
+static std::string qToStd(const QString& s)
+{
+    const QByteArray u = qToUtf8(s);
+    return std::string(u.data(), (size_t)u.size());
+}
+
+static qint64 qMin64(qint64 a, qint64 b) { return a < b ? a : b; }
+
+static bool mkdirP(const QString& path)
+{
+    const std::string p = qToStd(path);
+    if (p.empty()) return false;
+    std::string cur;
+    for (size_t i = 0; i < p.size(); ++i) {
+        cur += p[i];
+        if (p[i] == '/' || i + 1 == p.size()) {
+            ::mkdir(cur.c_str(), 0755);
+        }
+    }
+    struct stat st;
+    return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool writeFileAtomic(const QString& path, const QByteArray& data)
+{
+    const QString tmp = path + qFromUtf8(".part");
+    FILE* fp = ::fopen(qToStd(tmp).c_str(), "wb");
+    if (!fp) return false;
+    size_t wn = ::fwrite(data.data(), 1, (size_t)data.size(), fp);
+    ::fclose(fp);
+    if (wn != (size_t)data.size()) { ::remove(qToStd(tmp).c_str()); return false; }
+    ::remove(qToStd(path).c_str());
+    return ::rename(qToStd(tmp).c_str(), qToStd(path).c_str()) == 0;
+}
+
+static QByteArray readFileAll(const QString& path)
+{
+    FILE* fp = ::fopen(qToStd(path).c_str(), "rb");
+    if (!fp) return QByteArray();
+    ::fseek(fp, 0, SEEK_END);
+    long sz = ::ftell(fp);
+    if (sz <= 0) { ::fclose(fp); return QByteArray(); }
+    ::fseek(fp, 0, SEEK_SET);
+    QByteArray d;
+    d.resize((uint)sz);
+    size_t rn = ::fread(d.data(), 1, (size_t)sz, fp);
+    ::fclose(fp);
+    if ((long)rn != sz) return QByteArray();
+    return d;
+}
+
+static bool fileExists(const QString& path)
+{
+    struct stat st; return ::stat(qToStd(path).c_str(), &st) == 0;
+}
+
+static qint64 parseI64Str(const QString& s, bool* ok)
+{
+    const QByteArray b = qToUtf8(trimWs(s));
+    if (b.isEmpty()) { if (ok) *ok = false; return 0; }
+    char* endp = NULL;
+    long long v = strtoll(b.data(), &endp, 10);
+    const bool good = (endp && *endp == '\0');
+    if (ok) *ok = good;
+    return good ? (qint64)v : 0;
+}
+
+static bool parseRangeHeader(const QString& h, qint64 total, qint64* start, qint64* end)
+{
+    /* only bytes=start-end */
+    *start = 0;
+    *end = -1;
+    if (h.isEmpty()) {
+        if (total > 0) *end = total - 1;
+        return false;
+    }
+    QString s = trimWs(h);
+    const QString pfx = qFromUtf8("bytes=");
+    if (qToLower(s.left(pfx.length())) != pfx) return false;
+    s = s.mid(pfx.length());
+    const int dash = qIndexOf(s, qFromUtf8("-"));
+    if (dash < 0) return false;
+    const QString a = trimWs(s.left(dash));
+    const QString b = trimWs(s.mid(dash + 1));
+    if (a.isEmpty()) {
+        /* suffix bytes not supported here */
+        return false;
+    }
+    bool ok1 = false;
+    qint64 st = parseI64Str(a, &ok1);
+    if (!ok1 || st < 0) return false;
+    qint64 en = -1;
+    if (!b.isEmpty()) {
+        bool ok2 = false;
+        en = parseI64Str(b, &ok2);
+        if (!ok2 || en < st) return false;
+    }
+    if (total > 0) {
+        if (st >= total) return false;
+        if (en < 0 || en >= total) en = total - 1;
+    }
+    *start = st;
+    *end = en;
+    return true;
+}
+
+static bool sendAll(int fd, const char* data, size_t n)
+{
+    size_t off = 0;
+    while (off < n) {
+        ssize_t sn = ::send(fd, data + off, n - off, MSG_NOSIGNAL);
+        if (sn <= 0) return false;
+        off += (size_t)sn;
+    }
+    return true;
+}
+
+static bool sendStr(int fd, const QString& s)
+{
+    const QByteArray b = qToUtf8(s);
+    return sendAll(fd, b.data(), (size_t)b.size());
+}
+
+static QString readLine(int fd)
+{
+    QString out;
+    char c = 0;
+    while (out.length() < 8192) {
+        ssize_t n = ::recv(fd, &c, 1, 0);
+        if (n <= 0) break;
+        if (c == '\r') continue;
+        if (c == '\n') break;
+        out += QChar((unsigned char)c);
+    }
+    return out;
+}
+
+} // namespace
+
+VideoCache::VideoCache()
+    : m_enabled(true), m_maxBytes(2LL * 1024LL * 1024LL * 1024LL), m_usedBytes(0),
+      m_started(false), m_listenFd(-1), m_port(0), m_stop(false), m_nextToken(1)
+{
+    pthread_mutex_init(&m_mu, NULL);
+    const QString v = Config::value(qFromUtf8("video_cache.enabled"));
+    if (!v.isEmpty() && (v == qFromUtf8("0") || qToLower(v) == qFromUtf8("false")))
+        m_enabled = false;
+    const QString m = Config::value(qFromUtf8("video_cache.max_bytes"));
+    if (!m.isEmpty()) {
+        bool ok = false;
+        qint64 mb = parseI64Str(m, &ok);
+        if (ok && mb >= 64LL * 1024LL * 1024LL) m_maxBytes = mb;
+    }
+}
+
+VideoCache::~VideoCache()
+{
+    stop();
+    pthread_mutex_destroy(&m_mu);
+}
+
+VideoCache* VideoCache::instance()
+{
+    static VideoCache s;
+    return &s;
+}
+
+bool VideoCache::enabled() const { return m_enabled; }
+void VideoCache::setEnabled(bool on) { m_enabled = on; }
+qint64 VideoCache::maxBytes() const { return m_maxBytes; }
+void VideoCache::setMaxBytes(qint64 v) { m_maxBytes = v; }
+qint64 VideoCache::usedBytes() const { return m_usedBytes; }
+
+QString VideoCache::makeKey(const QString& id, const QString& quality, bool audioOnly) const
+{
+    return id + qFromUtf8("|") + (quality.isEmpty() ? qFromUtf8("default") : quality)
+           + qFromUtf8("|") + (audioOnly ? qFromUtf8("ao") : qFromUtf8("av"));
+}
+
+QString VideoCache::sanitizeName(const QString& s) const
+{
+    QString out;
+    for (int i = 0; i < (int)s.length(); ++i) {
+        const QChar c = s[i];
+        const char ch = latin1Of(c);
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+        out += ok ? c : QChar('_');
+        if (out.length() >= 160) { out = out.left(160); break; }
+    }
+    if (out.isEmpty()) out = qFromUtf8("item");
+    return out;
+}
+
+QString VideoCache::itemPrefix(const QString& id, const QString& quality, bool audioOnly) const
+{
+    const QString q = quality.isEmpty() ? qFromUtf8("default") : quality;
+    return sanitizeName(id) + qFromUtf8("_") + sanitizeName(q)
+           + qFromUtf8("_") + (audioOnly ? qFromUtf8("ao") : qFromUtf8("av"));
+}
+
+QString VideoCache::itemPath(const QString& prefix, const QString& ext) const
+{
+    return m_cacheDir + qFromUtf8("/") + prefix + ext;
+}
+
+void VideoCache::loadIndex()
+{
+    m_entries.clear();
+    m_usedBytes = 0;
+    const QString path = m_cacheDir + qFromUtf8("/index.meta");
+    FILE* fp = ::fopen(qToStd(path).c_str(), "rb");
+    if (!fp) return;
+    char buf[4096];
+    while (::fgets(buf, sizeof(buf), fp)) {
+        const QString line = trimWs(QString::fromUtf8(buf));
+        if (line.isEmpty() || line.startsWith(qFromUtf8("#"))) continue;
+        std::vector<QString> parts;
+        {
+            QString cur;
+            for (int i = 0; i < (int)line.length(); ++i) {
+                if (line[i] == QChar('\t')) { parts.push_back(cur); cur = QString(); }
+                else cur += line[i];
+            }
+            parts.push_back(cur);
+        }
+        if ((int)parts.size() < 9) continue;
+        VideoCacheEntry e;
+        e.id = parts[0];
+        e.quality = parts[1];
+        e.audioOnly = (parts[2] == qFromUtf8("1") || parts[2] == qFromUtf8("ao"));
+        e.provider = parts[3];
+        e.kind = parts[4];
+        e.totalSize = parseI64Str(parts[5], NULL);
+        e.cachedSize = parseI64Str(parts[6], NULL);
+        e.completed = (parts[7] == qFromUtf8("1"));
+        e.accessedAt = parseI64Str(parts[8], NULL);
+        if ((int)parts.size() > 9) e.lastUrl = parts[9];
+        if ((int)parts.size() > 10) e.referer = parts[10];
+        if ((int)parts.size() > 11) e.userAgent = parts[11];
+        if ((int)parts.size() > 12) e.proxy = parts[12];
+        e.blockSize = 1024 * 1024;
+        const QString key = makeKey(e.id, e.quality, e.audioOnly);
+        m_entries.insert(key, e);
+        if (e.cachedSize > 0) m_usedBytes += e.cachedSize;
+    }
+    ::fclose(fp);
+}
+
+void VideoCache::saveIndexLocked()
+{
+    const QString path = m_cacheDir + qFromUtf8("/index.meta");
+    QString out;
+    out += qFromUtf8("# votube video cache index v1\n");
+    for (QMap<QString, VideoCacheEntry>::Iterator it = m_entries.begin(); it != m_entries.end(); ++it) {
+        const VideoCacheEntry& e = MAP_IT_DATA(it);
+        QString line;
+        line += metaSafe(e.id); line += QChar('\t');
+        line += metaSafe(e.quality); line += QChar('\t');
+        line += e.audioOnly ? qFromUtf8("1") : qFromUtf8("0"); line += QChar('\t');
+        line += metaSafe(e.provider); line += QChar('\t');
+        line += metaSafe(e.kind); line += QChar('\t');
+        line += qLL((qint64)e.totalSize); line += QChar('\t');
+        line += qLL((qint64)e.cachedSize); line += QChar('\t');
+        line += e.completed ? qFromUtf8("1") : qFromUtf8("0"); line += QChar('\t');
+        line += qLL((qint64)e.accessedAt); line += QChar('\t');
+        line += metaSafe(e.lastUrl); line += QChar('\t');
+        line += metaSafe(e.referer); line += QChar('\t');
+        line += metaSafe(e.userAgent); line += QChar('\t');
+        line += metaSafe(e.proxy);
+        line += QChar('\n');
+        out += line;
+    }
+    writeFileAtomic(path, qToUtf8(out));
+}
+
+VideoCacheEntry* VideoCache::findEntryLocked(const QString& key)
+{
+    QMap<QString, VideoCacheEntry>::Iterator it = m_entries.find(key);
+    if (it == m_entries.end()) return 0;
+    return &MAP_IT_DATA(it);
+}
+
+void VideoCache::upsertEntryLocked(const VideoCacheEntry& e)
+{
+    const QString key = makeKey(e.id, e.quality, e.audioOnly);
+    m_entries.insert(key, e);
+}
+
+static void removeIfExists(const QString& path)
+{
+    if (fileExists(path)) QFile::remove(path);
+}
+
+void VideoCache::removeEntryFilesLocked(const QString& key)
+{
+    VideoCacheEntry* e = findEntryLocked(key);
+    if (!e) return;
+    const QString prefix = itemPrefix(e->id, e->quality, e->audioOnly);
+    /* 统一按前缀清: *.meta/*.map/*.m3u8/*.dat/_p_/_s_/_k_/_i_ 等全部产物 */
+    {
+        DIR* dir = ::opendir(qToStd(m_cacheDir).c_str());
+        if (dir) {
+            const std::string pfx = qToStd(prefix);
+            struct dirent* de;
+            while ((de = ::readdir(dir)) != NULL) {
+                const std::string name = de->d_name;
+                if (name.find(pfx) != 0) continue;
+                ::remove((qToStd(m_cacheDir) + "/" + name).c_str());
+            }
+            ::closedir(dir);
+        }
+    }
+    if (e->cachedSize > 0) m_usedBytes -= e->cachedSize;
+    if (m_usedBytes < 0) m_usedBytes = 0;
+    m_entries.remove(key);
+}
+
+void VideoCache::evictIfNeededLocked(qint64 needBytes)
+{
+    const qint64 high = (qint64)((double)m_maxBytes * 0.95);
+    const qint64 low = (qint64)((double)m_maxBytes * 0.85);
+    if (m_usedBytes + needBytes <= high) return;
+    /* 本会话注册过(正在播放/写入)的条目不许删: token -> key 即使用中集合. */
+    QMap<QString, bool> inUse;
+    for (QMap<QString, QString>::ConstIterator t = m_tokens.begin(); t != m_tokens.end(); ++t)
+        inUse.insert(MAP_IT_DATA(t), true);
+    /* LRU by accessedAt */
+    while (m_usedBytes + needBytes > low && !m_entries.isEmpty()) {
+        QString oldestKey;
+        qint64 oldestAt = 0;
+        bool has = false;
+        for (QMap<QString, VideoCacheEntry>::Iterator it = m_entries.begin(); it != m_entries.end(); ++it) {
+            if (inUse.contains(it.key())) continue;
+            if (!has || MAP_IT_DATA(it).accessedAt < oldestAt) {
+                has = true;
+                oldestAt = MAP_IT_DATA(it).accessedAt;
+                oldestKey = it.key();
+            }
+        }
+        if (!has) break;   /* 全部使用中: 宁可超限也不删 */
+        {
+            QMap<QString, VideoCacheEntry>::Iterator oi = m_entries.find(oldestKey);
+            const qint64 osize = (oi != m_entries.end()) ? MAP_IT_DATA(oi).cachedSize : 0;
+            fprintf(stderr, "[cache.video] evict key=%s size=%lld total=%lld\n",
+                    qToStd(oldestKey).c_str(), (long long)osize, (long long)m_usedBytes);
+        }
+        removeEntryFilesLocked(oldestKey);
+    }
+}
+
+bool VideoCache::readMapLocked(const QString& prefix, std::vector<unsigned char>& bits, int& blockCount)
+{
+    bits.clear();
+    blockCount = 0;
+    const QString path = itemPath(prefix, qFromUtf8(".map"));
+    const QByteArray d = readFileAll(path);
+    if (d.isEmpty()) return false;
+    /* format: "v1\nblockCount\n" + raw bytes */
+    int nl1 = -1;
+    int nl2 = -1;
+    for (int i = 0; i < d.size(); ++i) {
+        if (d[i] == '\n') { nl1 = i; break; }
+    }
+    if (nl1 < 0) return false;
+    for (int i = nl1 + 1; i < d.size(); ++i) {
+        if (d[i] == '\n') { nl2 = i; break; }
+    }
+    if (nl2 < 0) return false;
+    blockCount = QString::fromLatin1(d.data() + nl1 + 1, nl2 - (nl1 + 1)).toInt();
+    const int need = (blockCount + 7) / 8;
+    if (d.size() < nl2 + 1 + need) return false;
+    bits.assign((size_t)need, 0);
+    for (int i = 0; i < need; ++i) bits[(size_t)i] = (unsigned char)d[nl2 + 1 + i];
+    return true;
+}
+
+bool VideoCache::writeMapLocked(const QString& prefix, const std::vector<unsigned char>& bits, int blockCount)
+{
+    std::string d = "v1\n";
+    char num[32];
+    sprintf(num, "%d\n", blockCount);
+    d += num;
+    for (size_t i = 0; i < bits.size(); ++i) d += (char)bits[i];
+    return writeFileAtomic(itemPath(prefix, qFromUtf8(".map")),
+                           qbaFromData(d.data(), (int)d.size()));
+}
+
+bool VideoCache::hasBlock(const std::vector<unsigned char>& bits, int block) const
+{
+    const int idx = block / 8;
+    const int bit = block % 8;
+    if (idx < 0 || idx >= (int)bits.size()) return false;
+    return (bits[(size_t)idx] & (unsigned char)(1 << bit)) != 0;
+}
+
+void VideoCache::setBlock(std::vector<unsigned char>& bits, int block)
+{
+    const int idx = block / 8;
+    const int bit = block % 8;
+    if (idx < 0) return;
+    if (idx >= (int)bits.size()) bits.resize((size_t)idx + 1, 0);
+    bits[(size_t)idx] = (unsigned char)(bits[(size_t)idx] | (unsigned char)(1 << bit));
+}
+
+bool VideoCache::ensureStarted(const QString& dataDir)
+{
+    pthread_mutex_lock(&m_mu);
+    if (m_started) { pthread_mutex_unlock(&m_mu); return true; }
+    m_cacheDir = dataDir + qFromUtf8("/votube_video_cache");
+    mkdirP(m_cacheDir);
+    mkdirP(m_cacheDir + qFromUtf8("/tmp"));
+    loadIndex(); /* no scan */
+    fprintf(stderr, "[cache.video] start dir=%s entries=%d used=%lld limit=%lld\n",
+            qToStd(m_cacheDir).c_str(), (int)m_entries.size(),
+            (long long)m_usedBytes, (long long)m_maxBytes);
+
+    m_listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (m_listenFd < 0) { pthread_mutex_unlock(&m_mu); return false; }
+    int one = 1;
+    setsockopt(m_listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(0);
+    if (::bind(m_listenFd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        ::close(m_listenFd); m_listenFd = -1; pthread_mutex_unlock(&m_mu); return false;
+    }
+    if (::listen(m_listenFd, 16) != 0) {
+        ::close(m_listenFd); m_listenFd = -1; pthread_mutex_unlock(&m_mu); return false;
+    }
+    struct sockaddr_in got;
+    socklen_t gl = sizeof(got);
+    if (::getsockname(m_listenFd, (struct sockaddr*)&got, &gl) == 0)
+        m_port = (int)ntohs(got.sin_port);
+    m_stop = false;
+    m_started = true;
+    pthread_create(&m_thread, NULL, &VideoCache::serverThreadMain, this);
+    pthread_mutex_unlock(&m_mu);
+    fprintf(stderr, "[cache.video] proxy listen 127.0.0.1:%d\n", m_port);
+    return true;
+}
+
+void* VideoCache::serverThreadMain(void* arg)
+{
+    VideoCache* self = (VideoCache*)arg;
+    self->serverLoop();
+    return NULL;
+}
+
+void VideoCache::stop()
+{
+    pthread_mutex_lock(&m_mu);
+    if (!m_started) { pthread_mutex_unlock(&m_mu); return; }
+    m_stop = true;
+    int fd = m_listenFd;
+    m_listenFd = -1;
+    pthread_mutex_unlock(&m_mu);
+    /* 先 shutdown 再 close: 仅 close 不会唤醒另一线程阻塞中的 accept(). */
+    if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); ::close(fd); }
+    pthread_join(m_thread, NULL);
+    pthread_mutex_lock(&m_mu);
+    m_started = false;
+    saveIndexLocked();
+    pthread_mutex_unlock(&m_mu);
+}
+
+QString VideoCache::proxyUrlFor(const QString& provider, const QString& videoId,
+                                const QString& quality, bool audioOnly,
+                                const QString& originUrl, const QString& referer,
+                                const QString& userAgent, const QString& proxy)
+{
+    if (!m_enabled || originUrl.isEmpty()) return originUrl;
+    if (qToLower(originUrl.left(7)) == qFromUtf8("file://")) return originUrl;
+    /* 避免本地代理环回 */
+    if (qToLower(originUrl.left(17)) == qFromUtf8("http://127.0.0.1:")) return originUrl;
+    if (!ensureStarted(Config::configDirPath())) return originUrl;
+
+    pthread_mutex_lock(&m_mu);
+    const QString key = makeKey(videoId, quality, audioOnly);
+    VideoCacheEntry* e = findEntryLocked(key);
+    if (!e) {
+        VideoCacheEntry ne;
+        ne.id = videoId;
+        ne.quality = quality.isEmpty() ? qFromUtf8("default") : quality;
+        ne.audioOnly = audioOnly;
+        ne.provider = provider;
+        ne.kind = qFromUtf8("progressive");
+        ne.totalSize = -1;
+        ne.cachedSize = 0;
+        ne.completed = false;
+        ne.accessedAt = nowMs();
+        ne.lastUrl = originUrl;
+        ne.referer = referer;
+        ne.userAgent = userAgent;
+        ne.proxy = proxy;
+        ne.blockSize = 1024 * 1024;
+        upsertEntryLocked(ne);
+    } else {
+        e->accessedAt = nowMs();
+        e->lastUrl = originUrl;
+        e->provider = provider;
+        e->referer = referer;
+        e->userAgent = userAgent;
+        e->proxy = proxy;
+    }
+    /* 同一 key 只保留最新 token, 防止 token 表无限增长. */
+    QStringList stale;
+    for (QMap<QString, QString>::Iterator t = m_tokens.begin(); t != m_tokens.end(); ++t) {
+        if (MAP_IT_DATA(t) == key) stale.push_back(t.key());
+    }
+    for (QStringList::ConstIterator si = stale.begin(); si != stale.end(); ++si) {
+        m_tokenUrls.remove(*si);
+        m_tokens.remove(*si);
+    }
+    /* token 带时间/pid 盐, 本机其它进程不可枚举. */
+    const QString token = qLL(nowMs()) + qFromUtf8("-") + qLL((qint64)::getpid())
+                          + qFromUtf8("-") + QString::number(m_nextToken++);
+    m_tokens.insert(token, key);
+    m_tokenUrls.insert(token, originUrl);
+    saveIndexLocked();
+    pthread_mutex_unlock(&m_mu);
+
+    return qFromUtf8("http://127.0.0.1:") + QString::number(m_port)
+           + qFromUtf8("/v/") + token;
+}
+
+void VideoCache::updateOriginUrl(const QString& provider, const QString& videoId,
+                                 const QString& quality, bool audioOnly,
+                                 const QString& originUrl)
+{
+    pthread_mutex_lock(&m_mu);
+    const QString key = makeKey(videoId, quality, audioOnly);
+    VideoCacheEntry* e = findEntryLocked(key);
+    if (e) {
+        e->lastUrl = originUrl;
+        e->provider = provider;
+        for (QMap<QString, QString>::Iterator it = m_tokens.begin(); it != m_tokens.end(); ++it) {
+            if (MAP_IT_DATA(it) == key) m_tokenUrls.insert(it.key(), originUrl);
+        }
+        saveIndexLocked();
+    }
+    pthread_mutex_unlock(&m_mu);
+}
+
+QString VideoCache::lookupOriginLocked(const QString& token, VideoCacheEntry& out, QString& keyOut)
+{
+    QMap<QString, QString>::Iterator it = m_tokens.find(token);
+    if (it == m_tokens.end()) return QString();
+    keyOut = MAP_IT_DATA(it);
+    VideoCacheEntry* e = findEntryLocked(keyOut);
+    if (!e) return QString();
+    out = *e;
+    QMap<QString, QString>::Iterator it2 = m_tokenUrls.find(token);
+    if (it2 != m_tokenUrls.end()) return MAP_IT_DATA(it2);
+    return e->lastUrl;
+}
+
+void VideoCache::serverLoop()
+{
+    while (!m_stop) {
+        struct sockaddr_in caddr;
+        socklen_t cl = sizeof(caddr);
+        int fd = ::accept(m_listenFd, (struct sockaddr*)&caddr, &cl);
+        if (fd < 0) {
+            if (m_stop) break;
+            continue;
+        }
+        handleClient(fd);
+        ::close(fd);
+    }
+}
+
+static QString parseRequestTarget(const QString& reqLine)
+{
+    /* GET /v/123 HTTP/1.1 */
+    const int sp1 = qIndexOf(reqLine, qFromUtf8(" "));
+    if (sp1 < 0) return QString();
+    const int sp2 = qIndexOf(reqLine, qFromUtf8(" "), sp1 + 1);
+    if (sp2 < 0) return trimWs(reqLine.mid(sp1 + 1));
+    return trimWs(reqLine.mid(sp1 + 1, sp2 - (sp1 + 1)));
+}
+
+void VideoCache::handleClient(int fd)
+{
+    const QString reqLine = readLine(fd);
+    if (reqLine.isEmpty()) return;
+    const bool headOnly = qToLower(reqLine.left(5)) == qFromUtf8("head ");
+    const QString target = parseRequestTarget(reqLine);
+    QString rangeHeader;
+    /* read headers */
+    for (;;) {
+        const QString line = readLine(fd);
+        if (line.isEmpty()) break;
+        const int colon = qIndexOf(line, qFromUtf8(":"));
+        if (colon < 0) continue;
+        const QString k = trimWs(qToLower(line.left(colon)));
+        const QString v = trimWs(line.mid(colon + 1));
+        if (k == qFromUtf8("range")) rangeHeader = v;
+    }
+
+    QString token;
+    const QString prefix = qFromUtf8("/v/");
+    if (qToLower(target.left(prefix.length())) == prefix)
+        token = target.mid(prefix.length());
+    if (token.isEmpty()) {
+        sendStr(fd, qFromUtf8("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+    }
+    proxyOneRequest(fd, token, rangeHeader, headOnly);
+}
+
+struct HeaderCtx {
+    qint64 contentLength;
+    qint64 rangeStart;
+    qint64 rangeEnd;
+    qint64 rangeTotal;
+    int statusCode;
+    QString contentType;
+};
+
+static size_t curlHeaderCb(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    HeaderCtx* h = (HeaderCtx*)userdata;
+    const size_t n = size * nmemb;
+    QString line = trimWs(QString::fromUtf8(qbaFromData(ptr, (int)n)));
+    const QString lower = qToLower(line);
+    const QString cl = qFromUtf8("content-length:");
+    const QString cr = qFromUtf8("content-range:");
+    const QString ct = qFromUtf8("content-type:");
+    if (qToLower(line.left(cl.length())) == cl) {
+        h->contentLength = parseI64Str(trimWs(line.mid(cl.length())), NULL);
+    } else if (qToLower(line.left(cr.length())) == cr) {
+        /* bytes start-end/total */
+        QString v = trimWs(line.mid(cr.length()));
+        /* bytes 0-1/2 */
+        int sp = qIndexOf(v, qFromUtf8(" "));
+        if (sp >= 0) v = v.mid(sp + 1);
+        int dash = qIndexOf(v, qFromUtf8("-"));
+        int slash = qIndexOf(v, qFromUtf8("/"));
+        if (dash > 0 && slash > dash) {
+            h->rangeStart = parseI64Str(v.left(dash), NULL);
+            h->rangeEnd = parseI64Str(v.mid(dash + 1, slash - (dash + 1)), NULL);
+            const QString t = trimWs(v.mid(slash + 1));
+            if (t != qFromUtf8("*")) h->rangeTotal = parseI64Str(t, NULL);
+        }
+    } else if (qToLower(line.left(ct.length())) == ct) {
+        h->contentType = trimWs(line.mid(ct.length()));
+    } else if (lower.startsWith(qFromUtf8("http/"))) {
+        /* HTTP/1.1 206 ... */
+        int sp = qIndexOf(line, qFromUtf8(" "));
+        if (sp >= 0) h->statusCode = line.mid(sp + 1, 3).toInt();
+    }
+    return n;
+}
+
+struct StreamCtx {
+    int clientFd;
+    FILE* cacheFp;
+    qint64 offset;
+    qint64 written;
+    qint64 limit;
+    bool ok;
+    bool headersSent;
+    HeaderCtx* hdr;
+    QString contentType;
+    bool headOnly;
+    VideoCache* self;
+    QString prefix;
+    QString key;
+    int blockSize;
+    qint64 totalSize;
+};
+
+static void sendRespHeaders(StreamCtx* s)
+{
+    if (s->headersSent) return;
+    s->headersSent = true;
+    const bool partial = (s->hdr->rangeStart >= 0 && s->hdr->rangeTotal > 0);
+    QString resp;
+    if (partial) {
+        resp += qFromUtf8("HTTP/1.1 206 Partial Content\r\n");
+        resp += qFromUtf8("Content-Range: bytes ");
+        resp += qLL((qint64)s->hdr->rangeStart);
+        resp += qFromUtf8("-");
+        resp += qLL((qint64)s->hdr->rangeEnd);
+        resp += qFromUtf8("/");
+        resp += qLL((qint64)s->hdr->rangeTotal);
+        resp += qFromUtf8("\r\n");
+        const qint64 len = (s->hdr->rangeEnd >= s->hdr->rangeStart)
+                               ? (s->hdr->rangeEnd - s->hdr->rangeStart + 1)
+                               : s->hdr->contentLength;
+        if (len >= 0) {
+            resp += qFromUtf8("Content-Length: ");
+            resp += qLL((qint64)len);
+            resp += qFromUtf8("\r\n");
+        }
+    } else {
+        resp += qFromUtf8("HTTP/1.1 200 OK\r\n");
+        if (s->hdr->contentLength >= 0) {
+            resp += qFromUtf8("Content-Length: ");
+            resp += qLL((qint64)s->hdr->contentLength);
+            resp += qFromUtf8("\r\n");
+        }
+    }
+    resp += qFromUtf8("Accept-Ranges: bytes\r\n");
+    resp += qFromUtf8("Content-Type: ");
+    resp += s->hdr->contentType.isEmpty() ? qFromUtf8("video/mp4") : s->hdr->contentType;
+    resp += qFromUtf8("\r\nConnection: close\r\n\r\n");
+    sendStr(s->clientFd, resp);
+}
+
+static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    StreamCtx* s = (StreamCtx*)userdata;
+    const size_t n = size * nmemb;
+    if (!s || !s->ok) return 0;
+    if (!s->headersSent) {
+        /* 源站实际响应决定缓存写入对齐:
+         * 206 按 Content-Range 起点; 200(忽略 Range) 从 0 开始, 否则错位写坏缓存. */
+        if (s->hdr->statusCode == 206 && s->hdr->rangeStart >= 0)
+            s->offset = s->hdr->rangeStart;
+        else
+            s->offset = 0;
+        sendRespHeaders(s);
+    }
+    if (s->headOnly) return n;
+    if (s->cacheFp) {
+        ::fseek(s->cacheFp, (long)(s->offset + s->written), SEEK_SET);
+        size_t wn = ::fwrite(ptr, 1, n, s->cacheFp);
+        if (wn != n) {
+            /* cache write failed; keep streaming */
+            fprintf(stderr, "[cache.video] cache write failed\n");
+            ::fclose(s->cacheFp);
+            s->cacheFp = NULL;
+        } else {
+            ::fflush(s->cacheFp);
+        }
+    }
+    size_t off = 0;
+    while (off < n) {
+        ssize_t sn = ::send(s->clientFd, ptr + off, n - off, MSG_NOSIGNAL);
+        if (sn <= 0) { s->ok = false; return 0; }
+        off += (size_t)sn;
+    }
+    s->written += (qint64)n;
+    return n;
+}
+
+bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& rangeHeader,
+                                 bool headOnly)
+{
+    VideoCacheEntry e;
+    QString key;
+    QString origin;
+    pthread_mutex_lock(&m_mu);
+    origin = lookupOriginLocked(token, e, key);
+    pthread_mutex_unlock(&m_mu);
+    if (origin.isEmpty()) {
+        sendStr(fd, qFromUtf8("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return false;
+    }
+
+    const QString prefix = itemPrefix(e.id, e.quality, e.audioOnly);
+    const QString datPath = itemPath(prefix, qFromUtf8(".dat"));
+    const QString mapPath = itemPath(prefix, qFromUtf8(".map"));
+    const int blockSize = e.blockSize > 0 ? e.blockSize : 1024 * 1024;
+
+    /* try serve from cache when we know total size and range is fully cached */
+    qint64 totalKnown = e.totalSize;
+    qint64 reqStart = 0;
+    qint64 reqEnd = -1;
+    const bool hasRange = parseRangeHeader(rangeHeader, totalKnown > 0 ? totalKnown : 0, &reqStart, &reqEnd);
+    (void)hasRange;
+
+    pthread_mutex_lock(&m_mu);
+    std::vector<unsigned char> bits;
+    int blockCount = 0;
+    readMapLocked(prefix, bits, blockCount);
+    VideoCacheEntry* cur = findEntryLocked(key);
+    if (cur) { cur->accessedAt = nowMs(); totalKnown = cur->totalSize; }
+    pthread_mutex_unlock(&m_mu);
+
+    if (totalKnown > 0 && reqEnd < 0) reqEnd = totalKnown - 1;
+    if (totalKnown > 0 && reqStart >= 0 && reqEnd >= reqStart) {
+        int b0 = (int)(reqStart / blockSize);
+        int b1 = (int)(reqEnd / blockSize);
+        bool allCached = (blockCount > 0);
+        for (int b = b0; b <= b1 && allCached; ++b) {
+            if (b >= blockCount || !hasBlock(bits, b)) allCached = false;
+        }
+        if (allCached && fileExists(datPath)) {
+            FILE* fp = ::fopen(qToStd(datPath).c_str(), "rb");
+            if (fp) {
+                qint64 len = reqEnd - reqStart + 1;
+                QString resp;
+                resp += qFromUtf8("HTTP/1.1 206 Partial Content\r\n");
+                resp += qFromUtf8("Accept-Ranges: bytes\r\n");
+                resp += qFromUtf8("Content-Type: video/mp4\r\n");
+                resp += qFromUtf8("Content-Range: bytes ");
+                resp += qLL((qint64)reqStart) + qFromUtf8("-")
+                        + qLL((qint64)reqEnd) + qFromUtf8("/")
+                        + qLL((qint64)totalKnown) + qFromUtf8("\r\n");
+                resp += qFromUtf8("Content-Length: ") + qLL((qint64)len) + qFromUtf8("\r\n");
+                resp += qFromUtf8("Connection: close\r\n\r\n");
+                if (!sendStr(fd, resp)) { ::fclose(fp); return false; }
+                if (!headOnly) {
+                    ::fseek(fp, (long)reqStart, SEEK_SET);
+                    char buf[65536];
+                    qint64 left = len;
+                    while (left > 0) {
+                        size_t want = (size_t)(left > (qint64)sizeof(buf) ? (qint64)sizeof(buf) : left);
+                        size_t rn = ::fread(buf, 1, want, fp);
+                        if (rn == 0) break;
+                        if (!sendAll(fd, buf, rn)) { ::fclose(fp); return false; }
+                        left -= (qint64)rn;
+                    }
+                }
+                ::fclose(fp);
+                fprintf(stderr, "[cache.video] hit id=%s q=%s ao=%d range=%lld-%lld\n",
+                        qToStd(e.id).c_str(), qToStd(e.quality).c_str(), e.audioOnly ? 1 : 0,
+                        (long long)reqStart, (long long)reqEnd);
+                return true;
+            }
+        }
+    }
+
+    /* miss/partial: fetch from origin for requested range (or from 0) */
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        sendStr(fd, qFromUtf8("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return false;
+    }
+    HeaderCtx hdr;
+    hdr.contentLength = -1; hdr.rangeStart = -1; hdr.rangeEnd = -1; hdr.rangeTotal = -1; hdr.statusCode = 0;
+    StreamCtx ctx;
+    ctx.clientFd = fd;
+    ctx.cacheFp = NULL;
+    ctx.offset = reqStart;
+    ctx.written = 0;
+    ctx.limit = -1;
+    ctx.ok = true;
+    ctx.headersSent = false;
+    ctx.hdr = &hdr;
+    ctx.headOnly = headOnly;
+    ctx.self = this;
+    ctx.prefix = prefix;
+    ctx.key = key;
+    ctx.blockSize = blockSize;
+    ctx.totalSize = totalKnown;
+
+    QString fetchUrl = origin;
+    curl_easy_setopt(curl, CURLOPT_URL, qToStd(fetchUrl).c_str());
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curlHeaderCb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hdr);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteBodyCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (headOnly) curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+
+    struct curl_slist* hdrs = NULL;
+    if (!rangeHeader.isEmpty()) {
+        hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Range: ") + rangeHeader).c_str());
+    } else {
+        /* no range: stream from 0 */
+        ctx.offset = 0;
+        reqStart = 0;
+    }
+    if (!e.userAgent.isEmpty()) {
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(e.userAgent).c_str());
+    }
+    if (!e.referer.isEmpty()) {
+        hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Referer: ") + e.referer).c_str());
+    }
+    if (!e.proxy.isEmpty()) {
+        curl_easy_setopt(curl, CURLOPT_PROXY, qToStd(e.proxy).c_str());
+    }
+    if (hdrs) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+
+    /* open cache file for random write when caching sequential/aligned range */
+    if (!headOnly) {
+        ctx.cacheFp = ::fopen(qToStd(datPath).c_str(), "rb+");
+        if (!ctx.cacheFp) ctx.cacheFp = ::fopen(qToStd(datPath).c_str(), "wb+");
+    }
+
+    fprintf(stderr, "[cache.video] miss id=%s q=%s ao=%d reqRange=%s origin=%s\n",
+            qToStd(e.id).c_str(), qToStd(e.quality).c_str(), e.audioOnly ? 1 : 0,
+            qToStd(rangeHeader).c_str(), qToStd(origin).c_str());
+    CURLcode rc = curl_easy_perform(curl);
+    if (hdrs) curl_slist_free_all(hdrs);
+    if (ctx.cacheFp) { ::fflush(ctx.cacheFp); ::fclose(ctx.cacheFp); ctx.cacheFp = NULL; }
+    if (headOnly && !ctx.headersSent && hdr.statusCode > 0) {
+        /* HEAD 无 body 回调, 头在 perform 后统一回给客户端. */
+        sendRespHeaders(&ctx);
+    }
+    if (!ctx.headersSent) {
+        /* curl failed before headers */
+        sendStr(fd, qFromUtf8("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+    }
+    curl_easy_cleanup(curl);
+
+    if (rc == CURLE_OK && ctx.written >= 0) {
+        pthread_mutex_lock(&m_mu);
+        VideoCacheEntry* ce = findEntryLocked(key);
+        std::vector<unsigned char> bits2;
+        int blockCount2 = 0;
+        readMapLocked(prefix, bits2, blockCount2);
+        qint64 total = hdr.rangeTotal > 0 ? hdr.rangeTotal : (hdr.contentLength > 0 && ctx.offset == 0 ? hdr.contentLength : totalKnown);
+        if (ce && total > 0) ce->totalSize = total;
+        int newBlockCount = (total > 0) ? (int)((total + blockSize - 1) / blockSize) : blockCount2;
+        if (newBlockCount < blockCount2) newBlockCount = blockCount2;
+        if ((int)bits2.size() < (newBlockCount + 7) / 8) bits2.resize((size_t)((newBlockCount + 7) / 8), 0);
+        /* mark fully covered blocks */
+        const qint64 start = ctx.offset;
+        const qint64 end = ctx.offset + ctx.written;
+        if (total > 0) {
+            int b0 = (int)(start / blockSize);
+            int b1 = (int)((end - 1) / blockSize);
+            for (int b = b0; b <= b1; ++b) {
+                const qint64 bs = (qint64)b * blockSize;
+                const qint64 be = qMin64(bs + blockSize, total);
+                if (start <= bs && end >= be) setBlock(bits2, b);
+            }
+            writeMapLocked(prefix, bits2, newBlockCount);
+        }
+        /* recompute cached size roughly */
+        qint64 cached = 0;
+        for (int b = 0; b < newBlockCount; ++b) {
+            if (hasBlock(bits2, b)) {
+                const qint64 bs = (qint64)b * blockSize;
+                const qint64 be = total > 0 ? qMin64(bs + blockSize, total) : bs + blockSize;
+                cached += (be - bs);
+            }
+        }
+        if (ce) {
+            const qint64 delta = cached - ce->cachedSize;
+            ce->cachedSize = cached;
+            m_usedBytes += delta;
+            if (m_usedBytes < 0) m_usedBytes = 0;
+            ce->completed = (total > 0 && cached >= total);
+            ce->accessedAt = nowMs();
+        }
+        saveIndexLocked();
+        evictIfNeededLocked(0);
+        pthread_mutex_unlock(&m_mu);
+    }
+
+    return rc == CURLE_OK && ctx.ok;
+}

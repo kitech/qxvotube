@@ -11,6 +11,7 @@
 #include "StyleParams.h"
 #include "appsetup.h"
 #include "config.h"
+#include "videocache.h"
 #include "filecache.h"
 #include "globaluiutil.h"
 #include "version.h"
@@ -4609,6 +4610,32 @@ void MainWindow::customEvent(CustomEventBase* event)
             m_curPlayUrl = e->text;
             m_curPlayId = e->chipKey;
             m_playFallbackInFlight = false;
+            /* 边播边缓存(Phase 1): 仅 progressive http(s), 不处理 m3u8/livetv/local. */
+            {
+                const QString lower = qToLower(t.url);
+                const bool isHttp = lower.startsWith(qFromUtf8("http://"))
+                                 || lower.startsWith(qFromUtf8("https://"));
+                const bool isM3u8 = qIndexOf(lower, qFromUtf8(".m3u8")) >= 0;
+                const bool isLive = e->chipKey.startsWith(qFromUtf8("livetv:"))
+                                 || e->chipKey.startsWith(qFromUtf8("local:"));
+                if (isHttp && !isM3u8 && !isLive && m_videoMode) {
+                    QString provId;
+                    if (m_curProv) provId = m_curProv->id();
+                    const QString cached = VideoCache::instance()->proxyUrlFor(
+                        provId, e->chipKey, m_curQuality, m_audioOnly,
+                        t.url, e->referer, e->userAgent, e->proxy);
+                    if (cached != t.url) {
+                        fprintf(stderr, "[cache.video] use proxy url=%s origin=%s\n",
+                                qToUtf8(cached).data(), qToUtf8(t.url).data());
+                        t.url = cached;
+                        /* 本地代理回源时自带 headers/proxy,播放器直连本地代理 */
+                        if (m_player) {
+                            CxNetOptions localNo;
+                            m_player->setNetOptions(localNo);
+                        }
+                    }
+                }
+            }
             tryPlayTrack(t);
             switchToPlayerView(true);
             if (m_curDegraded && !m_curRequested.isEmpty()) {

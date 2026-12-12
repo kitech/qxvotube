@@ -23,6 +23,8 @@ static QString configDir() {
 #endif
 }
 
+QString Config::configDirPath() { return configDir(); }
+
 static std::string configFilePath() {
     return qStrToStd(configDir()) + "/config.json";
 }

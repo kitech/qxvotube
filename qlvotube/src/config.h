@@ -6,6 +6,7 @@
 
 class Config {
 public:
+    static QString configDirPath();
     static QString value(const QString& key);
     static bool setValue(const QString& key, const QString& value);
     static cJSON* loadRoot();

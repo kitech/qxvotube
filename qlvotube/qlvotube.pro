@@ -18,6 +18,7 @@ QMAKE_MACOSX_DEPLOYMENT_TARGET = 11.7
 SOURCES = src/main.cpp src/mainwindow.cpp src/appearance.cpp src/config.cpp \
           ../qlcomp/cJSON.c \
           src/api.cpp \
+          src/videocache.cpp \
           src/storage.cpp src/channel_db.cpp src/message_db.cpp \
           src/pending_db.cpp src/cache_db.cpp src/cache_fs.cpp \
           src/sticker_db.cpp \
@@ -36,7 +37,7 @@ SOURCES = src/main.cpp src/mainwindow.cpp src/appearance.cpp src/config.cpp \
           ../vendor/stb/stb_image.c   # stb_image 实现体唯一来源
 
 HEADERS = src/mainwindow.h src/appearance.h src/config.h src/globaluiutil.h \
-          src/api.h src/storage.h \
+          src/api.h src/storage.h src/videocache.h \
           src/channel_db.h src/message_db.h src/pending_db.h \
           src/cache_db.h src/cache_fs.h src/sticker_db.h \
           src/musicmodel.h src/musicstyle.h \
