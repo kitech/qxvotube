@@ -85,6 +85,8 @@ QList36<VideoItem> searchResult(cJSON* root) {
             vi.stats.replyCount = jint(it, "review");
             vi.extra.insert(qFromUtf8("view"),
                             (long long)vi.stats.viewCount); // UI 优先读 extra["view"]
+            if (!vi.id.isEmpty())
+                vi.webUrl = qFromUtf8("https://www.bilibili.com/video/") + vi.id;
             if (!vi.id.isEmpty()) out.append(vi);
         }
     }

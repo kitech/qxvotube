@@ -2195,6 +2195,7 @@ void MainWindow::enterVideoMode(int index)
         t.durationMs = (int)c.durationMs;
         t.coverSeed = QString();
         t.coverUrl = c.cover;
+        t.webUrl = c.webUrl;
         if (c.id.startsWith(qFromUtf8("livetv:"))) {
             /* 网络电视:直接带 m3u8 直链,playVideoAt 跳过 provider resolve */
             bool ok = false;
@@ -2244,6 +2245,31 @@ void MainWindow::enterVideoMode(int index)
 #endif
     }
     playVideoAt(m_videoIdx);
+}
+
+/* provider 未给 webUrl 时按 id 兜底构造(仅可推导站点). */
+static QString fallbackVideoWebUrl(const QString& provider, const QString& id)
+{
+    if (id.isEmpty()) return QString();
+    if (provider == qFromUtf8("bilibili")) {
+        QString bvid = id;
+        const int dot = qIndexOf(bvid, qFromUtf8("."));
+        if (dot > 0) bvid = bvid.left(dot);   /* 分P: bvid.cid → bvid */
+        return qFromUtf8("https://www.bilibili.com/video/") + bvid;
+    }
+    if (provider == qFromUtf8("youtube"))
+        return qFromUtf8("https://www.youtube.com/watch?v=") + id;
+    if (provider == qFromUtf8("douyin"))
+        return qFromUtf8("https://www.douyin.com/video/") + id;
+    if (provider == qFromUtf8("netflix"))
+        return qFromUtf8("https://www.netflix.com/title/") + id;
+    if (provider == qFromUtf8("xiaohongshu")) {
+        QString noteId = id;   /* id 可能是 noteId@token 形态 */
+        const int at = qIndexOf(noteId, qFromUtf8("@"));
+        if (at > 0) noteId = noteId.left(at);
+        return qFromUtf8("https://www.xiaohongshu.com/explore/") + noteId;
+    }
+    return QString();
 }
 
 static const qxv::Stream& pickStreamForMode(const qxv::PlayResult& pr, bool audioOnly)
@@ -2389,10 +2415,19 @@ void MainWindow::playVideoAt(int index)
 #endif
     }
     SharedStatusBar::instance()->showMessage(_("content.resolving"), 3000);
-    /* M7:网页地址(右键"在浏览器打开"用) */
-    m_curWebUrl = QString();
-    for (size_t k = 0; k < m_videoCards.size(); ++k)
-        if (m_videoCards[k].id == id) { m_curWebUrl = m_videoCards[k].webUrl; break; }
+    /* M7:网页地址(右键"在浏览器打开"用). 队列(快照恢复)优先, 再查网格,
+     * 最后按 provider/id 兜底构造(bilibili bvid 等). */
+    m_curWebUrl = (index >= 0 && index < (int)m_videoQueue.size())
+                      ? m_videoQueue[index].webUrl : QString();
+    if (m_curWebUrl.isEmpty()) {
+        for (size_t k = 0; k < m_videoCards.size(); ++k)
+            if (m_videoCards[k].id == id) {
+                m_curWebUrl = m_videoCards[k].webUrl;
+                break;
+            }
+    }
+    if (m_curWebUrl.isEmpty())
+        m_curWebUrl = fallbackVideoWebUrl(p->id(), id);
     /* 播放期换源状态:新播放请求清空 */
     m_curPlayId = id;
     m_curPlayUrl = QString();
@@ -3276,6 +3311,11 @@ void MainWindow::onVideoContextMenu(const QString& id, const QPoint& globalPos)
     } else if (m_curProv) {
         favProvider = m_curProv->id();
     }
+    if (webUrl.isEmpty())
+        webUrl = fallbackVideoWebUrl(
+            favProvider.isEmpty()
+                ? (m_curProv ? m_curProv->id() : QString()) : favProvider,
+            id);
     const bool favable = hasCard && !favProvider.isEmpty();
     const bool isFav = favable && fav_store::contains(favProvider, id);
 
@@ -3453,8 +3493,11 @@ void MainWindow::onPlayerContextMenu(const QPoint& globalPos)
                 qFromUtf8("已复制直链(带签名,可能过期)"), 4000);
         }
     } else if (sel == 2) {
-        if (!m_curWebUrl.isEmpty())
-            qOpenUrl(m_curWebUrl);
+        QString u = m_curWebUrl;
+        if (u.isEmpty() && m_curProv)
+            u = fallbackVideoWebUrl(m_curProv->id(), id);
+        if (!u.isEmpty())
+            qOpenUrl(u);
         else
             SharedStatusBar::instance()->showMessage(
                 qFromUtf8("该源未提供网页地址"), 3000);
@@ -5336,6 +5379,7 @@ void MainWindow::saveQueueSnapshot()
             c.author = m_videoQueue[i].artist;
             c.cover = m_videoQueue[i].coverUrl;
             c.durationMs = m_videoQueue[i].durationMs;
+            c.webUrl = m_videoQueue[i].webUrl;
             cards.push_back(c);
         }
     }
@@ -5365,6 +5409,7 @@ void MainWindow::restoreQueueSnapshot()
         t.artist = cards[i].author;
         t.coverUrl = cards[i].cover;
         t.durationMs = (int)cards[i].durationMs;
+        t.webUrl = cards[i].webUrl;
         t.playable = true;
         if ((int)i == current) qCurrent = (int)m_videoQueue.size();
         m_videoQueue.push_back(t);

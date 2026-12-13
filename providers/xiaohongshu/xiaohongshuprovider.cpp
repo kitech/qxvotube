@@ -55,6 +55,13 @@ VideoItem toVideoItem(const xhsapi::NoteItem& n) {
     vi.extra.insert(qFromUtf8("xsecSource"), qsFromStd(n.xsecSource));
     vi.extra.insert(qFromUtf8("type"), qsFromStd(n.type));
     vi.extra.insert(qFromUtf8("likedCount"), n.likedCount);
+    if (!vi.id.isEmpty()) {
+        vi.webUrl = qFromUtf8("https://www.xiaohongshu.com/explore/") + vi.id;
+        const QString tk = qsFromStd(n.xsecToken);
+        if (!tk.isEmpty())
+            vi.webUrl += qFromUtf8("?xsec_token=") + tk
+                         + qFromUtf8("&xsec_source=pc_feed");
+    }
     return vi;
 }
 

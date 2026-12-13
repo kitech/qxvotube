@@ -72,6 +72,9 @@ static void sectionItems(const cJSON* sec, QList36<VideoItem>* out) {
         vi.id     = jstr(it, "series_id");
         vi.title  = jstr(it, "series_title");
         vi.cover  = jstr(it, "series_cover");
+        if (!vi.id.isEmpty())
+            vi.webUrl = qFromUtf8("https://hongguoduanju.com/detail?series_id=")
+                        + vi.id;
         vi.extra.insert(qFromUtf8("intro"), jstr(it, "series_intro"));
         vi.extra.insert(qFromUtf8("episodeCnt"),
                         (long long)jint(it, "episode_cnt"));
@@ -142,6 +145,19 @@ QList36<VideoItem> rankList(cJSON* root, int page, bool* hasMore) {
         if (vi.id.isEmpty()) vi.id = jstr(it, "id");
         vi.title = jstr(it, "title");
         vi.cover = jstr(it, "cover");
+        {
+            QString u = jstr(it, "href");
+            if (!u.isEmpty()) {
+                if (!u.startsWith(qFromUtf8("http"))) {
+                    if (!u.startsWith(qFromUtf8("/"))) u = qFromUtf8("/") + u;
+                    u = qFromUtf8("https://hongguoduanju.com") + u;
+                }
+                vi.webUrl = u;
+            } else if (!vi.id.isEmpty()) {
+                vi.webUrl =
+                    qFromUtf8("https://hongguoduanju.com/detail?series_id=") + vi.id;
+            }
+        }
         vi.extra.insert(qFromUtf8("rank"), (long long)jint(it, "rank"));
         vi.extra.insert(qFromUtf8("heatText"), jstr(it, "heatText"));
         vi.extra.insert(qFromUtf8("scoreText"), jstr(it, "scoreText"));
@@ -174,6 +190,8 @@ Result seriesDetail(cJSON* root, VideoItem* viOut, QList36<VideoItem>* partsOut)
     vi.extra.insert(qFromUtf8("tags"), tags.join(qFromUtf8(",")));
     vi.extra.insert(qFromUtf8("accessibleEpisodeCnt"), accessible);
     vi.extra.insert(qFromUtf8("payType"), (long long)jint(sd, "pay_type"));
+    if (!vi.id.isEmpty())
+        vi.webUrl = qFromUtf8("https://hongguoduanju.com/detail?series_id=") + vi.id;
 
     QList36<VideoItem> parts;
     cJSON* vids = jarr(sd, "vid_list");
@@ -182,6 +200,7 @@ Result seriesDetail(cJSON* root, VideoItem* viOut, QList36<VideoItem>* partsOut)
         part.id = jstrVal(jat(vids, i));
         part.title = qFromUtf8("第%1集").arg(i + 1);
         part.extra.insert(qFromUtf8("seriesId"), vi.id);
+        part.webUrl = vi.webUrl;
         // 试看集外的分集打标(UI 可提前灰化;resolve 仍会计费墙)
         part.extra.insert(qFromUtf8("free"), accessible >= 0 && i < accessible);
         parts.append(part);

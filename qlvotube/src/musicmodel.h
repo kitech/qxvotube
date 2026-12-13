@@ -16,6 +16,7 @@ struct Track {
     qint64 ncmId;
     qint64 albumId;
     QString coverUrl;
+    QString webUrl;   /* 视频网页地址(空=该源未提供) */
     bool playable;
 };
 

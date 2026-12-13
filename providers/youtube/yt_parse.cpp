@@ -47,6 +47,9 @@ QList36<VideoItem> searchItems(cJSON* root) {
                                                "runs"), 0), "text");
                     cJSON* thumbs = jarr(jobj(cv, "thumbnail"), "thumbnails");
                     vi.cover = jstr(jat(thumbs, jsize(thumbs) - 1), "url");
+                    if (!vi.id.isEmpty())
+                        vi.webUrl = qFromUtf8("https://www.youtube.com/watch?v=")
+                                    + vi.id;
                     if (!vi.id.isEmpty()) items.append(vi);
                 }
             }

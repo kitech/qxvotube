@@ -59,9 +59,13 @@ VideoItem fromNoteCard(const cJSON* card, const QString& noteId,
     if (!jstr(inter, "likedCount").isEmpty())
         vi.extra.insert(qFromUtf8("likedCount"), jstr(inter, "likedCount"));
     vi.extra.insert(qFromUtf8("noteId"), noteId);
-    // M7:笔记页地址;卡片 create_time 形态不定(秒/毫秒),取不到就留 0
-    if (!vi.id.isEmpty())
+    /* M7:笔记页地址;带 xsec_token 才能稳定打开. */
+    if (!vi.id.isEmpty()) {
         vi.webUrl = qFromUtf8("https://www.xiaohongshu.com/explore/") + vi.id;
+        if (!token.isEmpty())
+            vi.webUrl += qFromUtf8("?xsec_token=") + token
+                         + qFromUtf8("&xsec_source=pc_feed");
+    }
     return vi;
 }
 
@@ -191,6 +195,8 @@ Result noteDetail(cJSON* root, const QString& noteId, VideoItem* viOut,
     VideoItem vi;
     vi.id = jstr(note, "noteId");
     if (vi.id.isEmpty()) vi.id = noteId;
+    if (!vi.id.isEmpty())
+        vi.webUrl = qFromUtf8("https://www.xiaohongshu.com/explore/") + vi.id;
     vi.title = jstr(note, "title");
     const cJSON* user = jobj(note, "user");
     vi.author = jstr(user, "nickname");
