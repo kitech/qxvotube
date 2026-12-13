@@ -68,6 +68,16 @@ void thumbLog(const QString& s)
 #endif
 }
 
+/* 解码/拉取失败必须可见(不受 QLVOTUBE_DEBUG 限制):
+ * webp/avif 插件缺失、403、磁盘坏图等在生产环境也要能定位. */
+static void thumbErr(const QString& s)
+{
+    const QByteArray b = qToUtf8(s);
+    fputs(b.data(), stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
 /* 魔数识别格式（按内容，不看扩展名）——移植 qlmusic extensionForData 口径 */
 static const char* sniffFormat(const uchar* p, int n)
 {
@@ -334,6 +344,9 @@ static void processLocalThumbQueue()
                 }
             }
         }
+        if (img.isNull())
+            thumbErr(qFromUtf8("[thumb] local decode FAIL path=")
+                     + localThumbPath(ctx->url));
         if (ctx->target) {
             QApplication::postEvent(ctx->target,
                                     new ThumbReadyEvent(ctx->url, shrinkThumb(img)));
@@ -417,11 +430,20 @@ void onThumbDone(const HttpResponse& resp, void* udata)
                                        thumbcache::imageLimitBytes());
         }
         const char* fmt = sniffFormat(p, n);
-        thumbLog(QString(qFromUtf8("thumb: decode http=%1 size=%2 head=%3 fmt=%4 path=%5 %6"))
-                 .arg(resp.httpCode).arg(n).arg(headHex(p, n))
-                 .arg(qFromUtf8(fmt)).arg(qFromUtf8(used)).arg(ctx ? ctx->url : QString()));
+        if (img.isNull()) {
+            thumbErr(QString(qFromUtf8(
+                "[thumb] decode FAIL http=%1 bytes=%2 fmt=%3 head=%4 url=%5"))
+                .arg(resp.httpCode).arg(n)
+                .arg(qFromUtf8(*fmt ? fmt : "?"))
+                .arg(headHex(p, n)).arg(ctx ? ctx->url : QString()));
+        } else {
+            thumbLog(QString(qFromUtf8("thumb: decode http=%1 size=%2 head=%3 fmt=%4 path=%5 %6"))
+                     .arg(resp.httpCode).arg(n).arg(headHex(p, n))
+                     .arg(qFromUtf8(fmt)).arg(qFromUtf8(used))
+                     .arg(ctx ? ctx->url : QString()));
+        }
     } else {
-        thumbLog(QString(qFromUtf8("thumb: no-body http=%1 curl=%2 %3"))
+        thumbErr(QString(qFromUtf8("[thumb] fetch FAIL http=%1 curl=%2 url=%3"))
                  .arg(resp.httpCode).arg(qFromUtf8(resp.curlErrStr.c_str()))
                  .arg(ctx ? ctx->url : QString()));
     }
@@ -471,6 +493,8 @@ void request(const QString& urlRaw, QWidget* target)
         QByteArray raw = filecache::readFile(filecache::coversDir(), key);
         if (!raw.isEmpty()) {
             const char* used = "-";
+            const char* dfmt = sniffFormat(
+                reinterpret_cast<const uchar*>(raw.data()), raw.size());
             QImage dimg = decodeImageBytes(
                 reinterpret_cast<const uchar*>(raw.data()), raw.size(), &used);
             if (!dimg.isNull()) {
@@ -478,6 +502,13 @@ void request(const QString& urlRaw, QWidget* target)
                 QApplication::postEvent(target, new ThumbReadyEvent(url, dimg));
                 return;
             }
+            thumbErr(QString(qFromUtf8(
+                "[thumb] disk decode FAIL key=%1 bytes=%2 fmt=%3 head=%4 url=%5"))
+                .arg(key).arg((int)raw.size())
+                .arg(qFromUtf8(*dfmt ? dfmt : "?"))
+                .arg(headHex(reinterpret_cast<const uchar*>(raw.data()),
+                             raw.size()))
+                .arg(url));
             filecache::removeFile(filecache::coversDir(), key);
         }
     }
