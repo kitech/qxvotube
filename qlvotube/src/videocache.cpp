@@ -189,8 +189,13 @@ static bool parseRangeHeader(const QString& h, qint64 total, qint64* start, qint
     const QString a = trimWs(s.left(dash));
     const QString b = trimWs(s.mid(dash + 1));
     if (a.isEmpty()) {
-        /* suffix bytes not supported here */
-        return false;
+        /* bytes=-N: 末尾 N 字节 */
+        bool okn = false;
+        const qint64 n = parseI64Str(b, &okn);
+        if (!okn || n <= 0 || total <= 0) return false;
+        *start = (n >= total) ? 0 : (total - n);
+        *end = total - 1;
+        return true;
     }
     bool ok1 = false;
     qint64 st = parseI64Str(a, &ok1);
@@ -591,6 +596,28 @@ bool VideoCache::importCompleted(const QString& provider, const QString& videoId
     fprintf(stderr, "[cache.video] imported id=%s q=%s ao=%d size=%lld\n",
             qToStd(videoId).c_str(), qToStd(quality).c_str(), audioOnly ? 1 : 0,
             (long long)size);
+    return true;
+}
+
+/* 播放时发现缓存成品明显短于卡片时长(下载截断/试看/直播窗口):
+ * 只失效 completed 条目, 避免对源本身就是短片的条目反复失效. */
+bool VideoCache::invalidateCompletedEntry(const QString& provider,
+                                          const QString& videoId,
+                                          const QString& quality, bool audioOnly)
+{
+    Q_UNUSED(provider);
+    pthread_mutex_lock(&m_mu);
+    const QString key = makeKey(videoId, quality, audioOnly);
+    VideoCacheEntry* e = findEntryLocked(key);
+    if (!e || !e->completed) {
+        pthread_mutex_unlock(&m_mu);
+        return false;
+    }
+    removeEntryFilesLocked(key);
+    saveIndexLocked();
+    pthread_mutex_unlock(&m_mu);
+    fprintf(stderr, "[cache.video] invalidate completed id=%s q=%s ao=%d\n",
+            qToStd(videoId).c_str(), qToStd(quality).c_str(), audioOnly ? 1 : 0);
     return true;
 }
 
@@ -1276,6 +1303,7 @@ struct StreamCtx {
     int blockSize;
     qint64 totalSize;
     bool cacheable;
+    bool cacheWriteOk; /* fwrite/fflush 成功才允许标记块已缓存 */
     bool isManifest;   /* 首块为 #EXTM3U: 改走 HLS manifest 流程 */
     QString datPath;
 };
@@ -1357,17 +1385,28 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
         /* 惰性打开: 错误响应(403 等)不产生空 .dat */
         s->cacheFp = ::fopen(qToStd(s->datPath).c_str(), "rb+");
         if (!s->cacheFp) s->cacheFp = ::fopen(qToStd(s->datPath).c_str(), "wb+");
+        if (!s->cacheFp) s->cacheWriteOk = false;
     }
     if (s->cacheFp) {
-        ::fseek(s->cacheFp, (long)(s->offset + s->written), SEEK_SET);
-        size_t wn = ::fwrite(ptr, 1, n, s->cacheFp);
-        if (wn != n) {
-            /* cache write failed; keep streaming */
-            fprintf(stderr, "[cache.video] cache write failed\n");
+        if (::fseek(s->cacheFp, (long)(s->offset + s->written), SEEK_SET) != 0) {
+            fprintf(stderr, "[cache.video] cache seek failed\n");
             ::fclose(s->cacheFp);
             s->cacheFp = NULL;
+            s->cacheWriteOk = false;
         } else {
-            ::fflush(s->cacheFp);
+            size_t wn = ::fwrite(ptr, 1, n, s->cacheFp);
+            if (wn != n) {
+                /* cache write failed; keep streaming */
+                fprintf(stderr, "[cache.video] cache write failed\n");
+                ::fclose(s->cacheFp);
+                s->cacheFp = NULL;
+                s->cacheWriteOk = false;
+            } else if (::fflush(s->cacheFp) != 0) {
+                fprintf(stderr, "[cache.video] cache flush failed\n");
+                ::fclose(s->cacheFp);
+                s->cacheFp = NULL;
+                s->cacheWriteOk = false;
+            }
         }
     }
     size_t off = 0;
@@ -1493,6 +1532,7 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     ctx.blockSize = blockSize;
     ctx.totalSize = totalKnown;
     ctx.cacheable = true;
+    ctx.cacheWriteOk = true;
     ctx.isManifest = false;
     ctx.datPath = datPath;
 
@@ -1559,7 +1599,7 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     }
     curl_easy_cleanup(curl);
 
-    if (rc == CURLE_OK && ctx.cacheable && ctx.written >= 0
+    if (rc == CURLE_OK && ctx.cacheable && ctx.cacheWriteOk && ctx.written >= 0
         && (hdr.statusCode == 200 || hdr.statusCode == 206)) {
         pthread_mutex_lock(&m_mu);
         VideoCacheEntry* ce = findEntryLocked(key);
@@ -2013,6 +2053,7 @@ struct SegCtx {
     int fd;
     FILE* fp;
     bool ok;
+    bool writeOk;      /* tmp 写入/fflush 成功才允许 rename + 标记 */
     bool headersSent;
     HeaderCtx* hdr;
 };
@@ -2044,6 +2085,7 @@ static size_t curlSegCb(char* ptr, size_t size, size_t nmemb, void* userdata)
         if (::fwrite(ptr, 1, n, s->fp) != n) {
             ::fclose(s->fp);
             s->fp = NULL;
+            s->writeOk = false;
         }
     }
     size_t off = 0;
@@ -2113,6 +2155,7 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
     sctx.fd = fd;
     sctx.fp = fp;
     sctx.ok = true;
+    sctx.writeOk = true;
     sctx.headersSent = false;
     sctx.hdr = &hdr;
 
@@ -2153,7 +2196,13 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
 
     const CURLcode rc = curl_easy_perform(curl);
     if (hdrs) curl_slist_free_all(hdrs);
-    if (fp) { ::fflush(fp); ::fclose(fp); fp = NULL; }
+    /* 用 sctx.fp: 回调内写失败已 fclose 并置空, 不能再对旧 fp 二次 close. */
+    if (sctx.fp) {
+        if (::fflush(sctx.fp) != 0) sctx.writeOk = false;
+        ::fclose(sctx.fp);
+        sctx.fp = NULL;
+    }
+    fp = NULL;
     curl_easy_cleanup(curl);
 
     if (headOnly && !sctx.headersSent && hdr.statusCode > 0) {
@@ -2168,7 +2217,8 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
     if (!sctx.headersSent)
         sendStr(fd, qFromUtf8("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
 
-    if (!headOnly && canCache && rc == CURLE_OK && sctx.ok && hdr.statusCode < 400
+    if (!headOnly && canCache && rc == CURLE_OK && sctx.ok && sctx.writeOk
+        && hdr.statusCode < 400
         && (hdr.statusCode == 200 || hdr.statusCode == 206)
         && (sub.rangeStart < 0 || hdr.statusCode == 206)
         && ::rename(qToStd(tmpPath).c_str(), qToStd(finalPath).c_str()) == 0) {

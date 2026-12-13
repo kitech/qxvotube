@@ -38,8 +38,8 @@ static QString downloadDirDefault()
 } // namespace
 
 Downloader::Downloader(QObject* parent)
-    : QObject(parent), m_proc(0), m_durMs(0), m_lastPct(-1), m_audioOnly(false),
-      m_inputSawVideo(false), m_inputSawAudio(false)
+    : QObject(parent), m_proc(0), m_durMs(0), m_lastOutMs(0), m_lastPct(-1),
+      m_audioOnly(false), m_inputSawVideo(false), m_inputSawAudio(false)
 {
 }
 
@@ -78,6 +78,7 @@ bool Downloader::start(const QString& url, const QString& title, long durationMs
 
     m_out = out;
     m_durMs = durationMs;
+    m_lastOutMs = 0;
     m_lastPct = -1;
     m_errTail = QString();
     m_audioOnly = audioOnly;
@@ -217,6 +218,7 @@ void Downloader::onProgressData()
         bool ok = false;
         const long long us = num.toLongLong(&ok);
         if (!ok) continue;
+        m_lastOutMs = (long)(us / 1000);
         if (m_durMs > 0) {
             int pct = (int)(us / 1000 * 100 / m_durMs);
             if (pct < 0) pct = 0;
@@ -241,12 +243,25 @@ void Downloader::onExited()
 #endif
     p->disconnect(this);
     p->deleteLater();
+    /* ffmpeg 对“源提前 EOF”按正常结束返回 0:用 progress 校验完整性. */
+    QString shortErr;
+    if (ok && m_durMs > 0 && m_lastOutMs > 0) {
+        const long long tol = (m_durMs / 50 > 10000) ? (m_durMs / 50) : 10000;
+        if ((long long)m_lastOutMs + tol < (long long)m_durMs) {
+            ok = false;
+            shortErr = QString::fromUtf8("下载不完整: %1s/%2s")
+                           .arg(m_lastOutMs / 1000).arg(m_durMs / 1000);
+        }
+    }
+    fprintf(stderr, "[download] out=%lds expected=%lds ok=%d file=%s\n",
+            m_lastOutMs / 1000, m_durMs / 1000, ok ? 1 : 0,
+            qToUtf8(m_out).data());
     if (ok) {
         emitPct(100);
         finish(true, QString());
     } else {
         emitPct(-2);
-        QString err = qTrim(m_errTail);
+        QString err = shortErr.isEmpty() ? qTrim(m_errTail) : shortErr;
         if (err.length() > 300) err = err.right(300);
         finish(false, err.isEmpty() ? qFromUtf8("ffmpeg exit != 0") : err);
     }

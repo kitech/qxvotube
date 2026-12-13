@@ -47,6 +47,9 @@ public:
                          const QString& filePath);
     /* 诊断: 内存计数(QLVOTUBE_MEMLOG 用). */
     QString debugStats() const;
+    /* 播放时发现“缓存成品”明显短于预期: 丢弃该条目(仅 completed 时生效). */
+    bool invalidateCompletedEntry(const QString& provider, const QString& videoId,
+                                  const QString& quality, bool audioOnly);
 
     /* 启动代理(只读 index.meta,不扫描目录). */
     bool ensureStarted(const QString& dataDir);

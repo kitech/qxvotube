@@ -3739,8 +3739,11 @@ void MainWindow::onDownloadCurrent()
         const QString proxy = px != 0 ? qFromUtf8(px) : QString();
         if (playerBar) playerBar->setDownloadState(0);
         const QString dlQuality = stPick.quality;
-        /* HLS 下载成品是合流文件, 与 HLS 播放条目结构不兼容, 不导入缓存. */
-        const bool skipImport = qIndexOf(qToLower(url), qFromUtf8(".m3u8")) >= 0;
+        /* HLS 成品是合流文件, 与 HLS 播放条目结构不兼容; kind/extra 也要算. */
+        const bool skipImport =
+            qToLower(stPick.kind).contains(qFromUtf8("hls"))
+            || qIndexOf(qToLower(url), qFromUtf8(".m3u8")) >= 0
+            || stPick.extra.contains(qFromUtf8("hlsMaster"));
         const bool ok = m_dl->start(url, title, dur,
             [this](int pct) {
                 if (playerBar) playerBar->setDownloadState(pct);
@@ -4155,6 +4158,26 @@ void MainWindow::onPlayerDuration(long ms)
 {
     m_durMs = ms;
     if (playerBar) playerBar->setDuration((int)ms);
+    /* 缓存/下载成品比卡片时长明显短: 丢弃条目, 避免以后一直只播前几分钟. */
+    if (m_videoMode && m_videoIdx >= 0
+        && m_videoIdx < (int)m_videoQueue.size() && m_curProv != 0) {
+        const long expect = (long)m_videoQueue[m_videoIdx].durationMs;
+        const long tol = (expect / 50 > 10000) ? (expect / 50) : 10000;
+        if (expect > 0 && ms > 0 && ms + tol < expect) {
+            const bool dropped =
+                VideoCache::instance()->invalidateCompletedEntry(
+                    m_curProv->id(), m_curPlayId, m_curQuality, m_audioOnly);
+            fprintf(stderr,
+                    "[cache.video] duration mismatch id=%s got=%lds expect=%lds dropped=%d\n",
+                    qToUtf8(m_curPlayId).data(), ms / 1000, expect / 1000,
+                    dropped ? 1 : 0);
+            if (dropped)
+                SharedStatusBar::instance()->showMessageTyped(
+                    qFromUtf8("缓存文件不完整(%1s/%2s)，已丢弃；请重播")
+                        .arg(ms / 1000).arg(expect / 1000),
+                    StatusError, 8000);
+        }
+    }
 }
 
 void MainWindow::onVolumeChanged(int pct)

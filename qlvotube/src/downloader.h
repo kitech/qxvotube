@@ -44,6 +44,7 @@ private:
 
     QProcess* m_proc;
     long m_durMs;
+    long m_lastOutMs;      /* -progress 最后 out_time(ms):完整性校验 */
     int m_lastPct;
     QString m_out;
     QString m_errTail;
