@@ -42,6 +42,10 @@ QStringList& lru() { static QStringList l; return l; }
 int g_requested = 0;
 int g_failed = 0;
 const int kMaxThumbs = 300;
+/* 封面只保留显示尺寸并按字节淘汰: 原图常见 2560x1440≈14.7MB,
+ * 仅按 300 张限制会堆到 GB 级. */
+const int kThumbMaxEdge = 480;
+const long long kMaxThumbBytes = 64LL * 1024 * 1024;
 /* 图片磁盘缓存上限(GUI 线程刷新,泵线程只读) */
 std::atomic<long long> g_imageLimit(500LL * 1024 * 1024);
 
@@ -214,6 +218,32 @@ static void localThumbSleepMs(int ms)
 
 static QImage decodeImageBytes(const uchar* p, int n, const char** usedOut);
 
+/* 解码后立即缩到显示尺寸(网格卡片最宽约 300-400px, 480 足够).
+ * 泵线程/本地抽帧线程都会走这里, 避免整张原图经事件队列进 GUI. */
+static QImage shrinkThumb(const QImage& img)
+{
+    if (img.isNull()) return img;
+    const int w0 = img.width();
+    const int h0 = img.height();
+    if (w0 <= kThumbMaxEdge && h0 <= kThumbMaxEdge) return img;
+    int w = w0;
+    int h = h0;
+    if (w0 >= h0) {
+        w = kThumbMaxEdge;
+        h = h0 * kThumbMaxEdge / w0;
+    } else {
+        h = kThumbMaxEdge;
+        w = w0 * kThumbMaxEdge / h0;
+    }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+#ifdef QT3_BUILD
+    return img.smoothScale(w, h, QImage::ScaleFree);
+#else
+    return img.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+#endif
+}
+
 static bool runFfmpegThumb(const QString& inPath, const QString& outPath, int ssSec)
 {
     ensureDir(vthumbDir());
@@ -305,7 +335,8 @@ static void processLocalThumbQueue()
             }
         }
         if (ctx->target) {
-            QApplication::postEvent(ctx->target, new ThumbReadyEvent(ctx->url, img));
+            QApplication::postEvent(ctx->target,
+                                    new ThumbReadyEvent(ctx->url, shrinkThumb(img)));
         }
         delete ctx;
     }
@@ -394,6 +425,7 @@ void onThumbDone(const HttpResponse& resp, void* udata)
                  .arg(resp.httpCode).arg(qFromUtf8(resp.curlErrStr.c_str()))
                  .arg(ctx ? ctx->url : QString()));
     }
+    img = shrinkThumb(img);
     if (ctx && ctx->target) {
         QApplication::postEvent(ctx->target, new ThumbReadyEvent(ctx->url, img));
     }
@@ -442,6 +474,7 @@ void request(const QString& urlRaw, QWidget* target)
             QImage dimg = decodeImageBytes(
                 reinterpret_cast<const uchar*>(raw.data()), raw.size(), &used);
             if (!dimg.isNull()) {
+                dimg = shrinkThumb(dimg);
                 QApplication::postEvent(target, new ThumbReadyEvent(url, dimg));
                 return;
             }
@@ -490,10 +523,25 @@ QPixmap pixmap(const QString& urlRaw)
 
 int requested() { return g_requested; }
 int failed() { return g_failed; }
+int cachedCount() { return cache().size(); }
+int stateCount() { return state().size(); }
+long long cachedBytes()
+{
+    /* 仅诊断:按 Qt 口径 (w*h*depth/8) 估算封面内存,不修改缓存. */
+    long long n = 0;
+    for (QMap<QString, QPixmap>::ConstIterator it = cache().begin();
+         it != cache().end(); ++it) {
+        const QPixmap& pm = *it;
+        if (!pm.isNull())
+            n += (long long)pm.width() * pm.height() * (pm.depth() / 8);
+    }
+    return n;
+}
 
 void accept(const QString& url, const QImage& image)
 {
-    if (image.isNull()) {
+    const QImage img = shrinkThumb(image);
+    if (img.isNull()) {
         state()[url] = 2;
         ++g_failed;
         if (getenv("QLVOTUBE_DEBUG") != 0) {
@@ -507,15 +555,17 @@ void accept(const QString& url, const QImage& image)
     }
 #ifdef QT3_BUILD
     QPixmap pm;
-    pm.convertFromImage(image);
+    pm.convertFromImage(img);
     cache().insert(url, pm);
 #else
-    cache().insert(url, QPixmap::fromImage(image));
+    cache().insert(url, QPixmap::fromImage(img));
 #endif
     state()[url] = 3;
     qstrListRemoveOne(lru(), url);
     lru().prepend(url);
-    while (lru().size() > (uint)kMaxThumbs) {
+    while (!lru().isEmpty()
+           && (lru().size() > (uint)kMaxThumbs
+               || cachedBytes() > kMaxThumbBytes)) {
         const QString victim = lru().last();
         qstrListRemoveOne(lru(), victim);
         cache().remove(victim);

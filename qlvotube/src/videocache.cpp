@@ -476,6 +476,44 @@ void VideoCache::stats(qint64* hits, qint64* misses, qint64* hitBytes) const
     pthread_mutex_unlock((pthread_mutex_t*)&m_mu);
 }
 
+/* 诊断: 内存计数(QLVOTUBE_MEMLOG 用). 只读锁内快照, 不改变状态. */
+QString VideoCache::debugStats() const
+{
+    pthread_mutex_lock((pthread_mutex_t*)&m_mu);
+    const int entries = m_entries.size();
+    const int tokens = m_tokens.size();
+    const int hlsSubs = m_hlsSubs.size();
+    const int segLocks = m_segLocks.size();
+    const qint64 used = m_usedBytes;
+    const qint64 maxb = m_maxBytes;
+    const qint64 hits = m_hits;
+    const qint64 misses = m_misses;
+    pthread_mutex_unlock((pthread_mutex_t*)&m_mu);
+    pthread_mutex_lock((pthread_mutex_t*)&m_connMu);
+    const int conns = m_activeConns;
+    pthread_mutex_unlock((pthread_mutex_t*)&m_connMu);
+    QString s;
+    s += qFromUtf8("entries=");
+    s += QString::number(entries);
+    s += qFromUtf8(" used=");
+    s += QString::number((long long)used);
+    s += qFromUtf8(" max=");
+    s += QString::number((long long)maxb);
+    s += qFromUtf8(" tokens=");
+    s += QString::number(tokens);
+    s += qFromUtf8(" hlsSubs=");
+    s += QString::number(hlsSubs);
+    s += qFromUtf8(" segLocks=");
+    s += QString::number(segLocks);
+    s += qFromUtf8(" conns=");
+    s += QString::number(conns);
+    s += qFromUtf8(" hits=");
+    s += QString::number((long long)hits);
+    s += qFromUtf8(" misses=");
+    s += QString::number((long long)misses);
+    return s;
+}
+
 bool VideoCache::importCompleted(const QString& provider, const QString& videoId,
                                  const QString& quality, bool audioOnly,
                                  const QString& filePath)

@@ -151,6 +151,7 @@ private slots:
     void onPlayerPosition(long ms);
     void onPlayerDuration(long ms);
     void onRefreshBuffered();    // 独立定时器:缓冲进度与播放进度分开刷新
+    void onMemLog();             // QLVOTUBE_MEMLOG=1:每 10s 输出内存诊断
     void onPlayerError(int code, const QString& msg);
     void onSeekRequested(int ms); // 与 PlayerBar::seekRequested(int) 同型
     void onSeekFlush();           // 150ms 合并到期:提交最终 seek
@@ -206,6 +207,7 @@ private:
     QString m_resolveRetryId;       /* 403 已重解析过的条目 id */
     class Downloader* m_dl = nullptr;
     void* m_bufTimer = nullptr;  // QTimer*:250ms 独立刷新缓冲进度
+    void* m_memTimer = nullptr;  // QTimer*:QLVOTUBE_MEMLOG 内存诊断
     bool m_playFinished = false; // 当前项自然播完且未被自动切歌覆盖
     int m_pendingSeekMs = -1;    // 播完后拖进度:待跳转位置(ms),-1=无
     int m_rotation = 0;          /* 画面顺时针旋转角(0/90/180/270) */

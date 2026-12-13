@@ -45,6 +45,8 @@ public:
     bool importCompleted(const QString& provider, const QString& videoId,
                          const QString& quality, bool audioOnly,
                          const QString& filePath);
+    /* 诊断: 内存计数(QLVOTUBE_MEMLOG 用). */
+    QString debugStats() const;
 
     /* 启动代理(只读 index.meta,不扫描目录). */
     bool ensureStarted(const QString& dataDir);

@@ -41,6 +41,11 @@ QPixmap pixmap(const QString& url);
 int requested();
 int failed();
 
+// 诊断:内存已解码封面数 / 状态表条目数 / 占用字节(QLVOTUBE_MEMLOG 用,仅 GUI 线程)
+int cachedCount();
+int stateCount();
+long long cachedBytes();
+
 // 事件落地(ContentView::customEvent 调用;GUI 线程)
 void accept(const QString& url, const QImage& image);
 

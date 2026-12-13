@@ -138,6 +138,7 @@ static void scanLocalDirRecursive(const QString& dir, QStringList* out,
 #include "providers/common/debuglog.h"   /* QXVOTUBE_DEBUG → providers 分级日志 */
 #include "videoui.h"
 #include "videothumbcache.h"
+#include "identicon.h"
 #include "tvlist.h"
 #include "translator.h"
 
@@ -706,6 +707,13 @@ void MainWindow::buildCentralWidget()
     m_bufTimer = new QTimer(this);
     QObject::connect((QTimer*)m_bufTimer, SIGNAL(timeout()),
                      this, SLOT(onRefreshBuffered()));
+    /* 内存诊断(默认关闭):QLVOTUBE_MEMLOG=1 时每 10s 打一行 RSS + 计数 */
+    if (getenv("QLVOTUBE_MEMLOG") != 0) {
+        m_memTimer = new QTimer(this);
+        QObject::connect((QTimer*)m_memTimer, SIGNAL(timeout()),
+                         this, SLOT(onMemLog()));
+        ((QTimer*)m_memTimer)->start(10000);
+    }
     m_repeatMode = Config::value("player.repeat").toInt();
     m_shuffle = Config::value("player.shuffle") == qFromUtf8("1");
     {
@@ -3796,6 +3804,49 @@ void MainWindow::onPlayerFinished()
         return;
     }
     advanceNext(true);   /* 自然播完:仅 repeat=all 环绕(qlmusic 语义) */
+}
+
+void MainWindow::onMemLog()
+{
+    /* QLVOTUBE_MEMLOG=1 内存诊断:每 10s 一行,便于长时间播放对比增长曲线.
+     * rss=进程常驻集; cache=视频缓存索引/HLS 子表; thumbs=封面内存缓存/状态表. */
+    long rssKb = -1;
+    {
+        std::ifstream f("/proc/self/status");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.compare(0, 6, "VmRSS:") == 0) {
+                rssKb = std::atol(line.c_str() + 6);
+                break;
+            }
+        }
+    }
+    const int cueCount = m_subtitleTracks.isEmpty()
+        ? 0 : (int)m_subtitleTracks[0].cues.size();
+    QString s;
+    s += qFromUtf8("[MEMLOG] rss=");
+    s += QString::number(rssKb);
+    s += qFromUtf8("kB cache(");
+    s += VideoCache::instance()->debugStats();
+    s += qFromUtf8(") subs(cues=");
+    s += QString::number(cueCount);
+    s += qFromUtf8(") ui(cards=");
+    s += QString::number((int)m_videoCards.size());
+    s += qFromUtf8(" queue=");
+    s += QString::number((int)m_videoQueue.size());
+    s += qFromUtf8(" titles=");
+    s += QString::number((int)m_videoTitles.size());
+    s += qFromUtf8(") thumbs=");
+    s += QString::number(thumbcache::cachedCount());
+    s += QChar('/');
+    s += QString::number(thumbcache::stateCount());
+    s += qFromUtf8(" thumbsMB=");
+    s += QString::number(thumbcache::cachedBytes() / (1024 * 1024));
+    s += qFromUtf8(" idMB=");
+    s += QString::number(identiconCacheBytes() / (1024 * 1024));
+    s += QChar('\n');
+    fputs(qToUtf8(s).data(), stderr);
+    fflush(stderr);
 }
 
 void MainWindow::onRefreshBuffered()
