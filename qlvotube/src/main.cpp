@@ -10,6 +10,12 @@
 #include "version.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <curl/curl.h>
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
 #include <qfile.h>
 #include <qstringlist.h>
 #ifdef __linux__
@@ -32,9 +38,58 @@ void stbarShowStatusMessage(const QString &msg, SticonIcon type, int timeout)
     SharedStatusBar::instance()->showMessageTyped(msg, (StatusMessageType)type, timeout);
 }
 
+/* 常开:确认实际加载的 libcurl 版本/路径,是否 impersonate fork. */
+static void logCurlBuildInfo()
+{
+    const char* ver = curl_version();
+    fprintf(stderr, "[curl] version=%s\n", ver ? ver : "?");
+
+    const curl_version_info_data* vi = curl_version_info(CURLVERSION_NOW);
+    if (vi != 0) {
+        fprintf(stderr, "[curl] ssl=%s brotli=%s zstd=%s nghttp2=%s quic=%s ares=%s\n",
+                vi->ssl_version ? vi->ssl_version : "-",
+                vi->brotli_version ? vi->brotli_version : "-",
+                vi->zstd_version ? vi->zstd_version : "-",
+                vi->nghttp2_version ? vi->nghttp2_version : "-",
+                vi->quic_version ? vi->quic_version : "-",
+                vi->ares ? vi->ares : "-");
+        fprintf(stderr, "[curl] features=0x%x", vi->features);
+        if (vi->feature_names != 0) {
+            fprintf(stderr, " [");
+            for (int i = 0; vi->feature_names[i] != 0; ++i)
+                fprintf(stderr, "%s%s", i ? "," : "", vi->feature_names[i]);
+            fprintf(stderr, "]");
+        }
+        fprintf(stderr, "\n");
+    }
+
+    const bool isImp = (ver != 0 && strstr(ver, "IMPERSONATE") != 0);
+    const char* imp = getenv("CURL_IMPERSONATE");
+    const char* impHdr = getenv("CURL_IMPERSONATE_HEADERS");
+    const char* libPath = "-";
+
+#ifdef __linux__
+    /* dladdr 给出 curl_version 符号实际所在的库,避免 maps 里先出现系统 libcurl. */
+    Dl_info di;
+    if (dladdr((void*)&curl_version, &di) != 0 && di.dli_fname != 0)
+        libPath = di.dli_fname;
+#endif
+
+    fprintf(stderr,
+            "[curl] lib=%s fork=%s impersonate=%s headers=%s\n",
+            libPath, isImp ? "yes" : "no",
+            (imp != 0 && imp[0] != 0) ? imp : "(off)",
+            (impHdr != 0 && impHdr[0] != 0) ? impHdr : "(default)");
+}
+
 #include "app_icon.xpm"
 
 int main(int argc, char* argv[]) {
+    /* fork 存在时由库在 curl_easy_init() 后自动应用;
+     * HEADERS=no 保留项目自己的 UA/Referer/Cookie. */
+    setenv("CURL_IMPERSONATE", "chrome131", 0);
+    setenv("CURL_IMPERSONATE_HEADERS", "no", 0);
+    logCurlBuildInfo();
 #ifdef __linux__
     mallopt(M_MMAP_THRESHOLD, 32768);
     mallopt(M_ARENA_MAX, 2);

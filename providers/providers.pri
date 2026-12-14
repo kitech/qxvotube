@@ -103,4 +103,25 @@ HEADERS += \
 # xhs 签名器 RC4(公有领域,纯 C)
 SOURCES += $$QXV_PROVIDERS_DIR/../vendor/wjcryptlib/WjCryptLib_Rc4.c
 
-LIBS += -lcurl -lssl -lcrypto -lz -lpthread
+#
+# libcurl 动态依赖:
+#   默认优先 libcurl-impersonate fork; 没有 fork 回退系统 libcurl.
+#   QXVOTUBE_CURL=system      强制系统版
+#   QXVOTUBE_CURL=impersonate 强制 fork(缺失报错)
+#
+CURL_MODE = $$(QXVOTUBE_CURL)
+CURL_FORK = $$system(pkg-config --exists libcurl-impersonate 2>/dev/null && echo yes)
+contains(CURL_MODE, system) {
+    LIBS += -lcurl
+} else {
+    !isEmpty(CURL_FORK) {
+        LIBS += -lcurl-impersonate
+        DEFINES += QXV_CURL_IMPERSONATE=1
+    } else {
+        contains(CURL_MODE, impersonate) {
+            error("QXVOTUBE_CURL=impersonate but libcurl-impersonate not found")
+        }
+        LIBS += -lcurl
+    }
+}
+LIBS += -lssl -lcrypto -lz -lpthread

@@ -142,7 +142,6 @@ macx {
 }
 
 unix:!macx: LIBS += -lX11
-LIBS += -lcurl
 
 # SQLite 依赖检测（照抄 qltox.pro:155-164）
 SQLITE_CFLAGS = $$system(pkg-config --cflags sqlite3 2>/dev/null)
