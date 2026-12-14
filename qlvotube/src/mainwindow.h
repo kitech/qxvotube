@@ -168,6 +168,7 @@ private slots:
     void onMemLog();             // QLVOTUBE_MEMLOG=1:每 10s 输出内存诊断
     void onPlayerError(int code, const QString& msg);
     void onAutoReplay();
+    void onCacheOriginStale(const QString& key);
     void onSeekRequested(int ms); // 与 PlayerBar::seekRequested(int) 同型
     void onSeekFlush();           // 150ms 合并到期:提交最终 seek
 
@@ -237,6 +238,8 @@ private:
     QString m_lastActivatedId;       /* 最近一次卡片点击 id(防双击重播) */
     long long m_lastActivatedMs = 0;
     BufferWaitState m_bufWait;       /* 网络 VOD 缓冲门控 */
+    QString m_cacheRefreshKey;       /* 源失效重解析所属视频 id */
+    int m_cacheRefreshTries = 0;     /* 已重解析次数 */
     /* 当前播放来源:决定 advanceNext 走哪条队列(修复 argv 被恢复队列抢占) */
     enum PlaySource { SrcNone, SrcVideoQueue, SrcArgv, SrcPlaylist };
     PlaySource m_playSource = SrcNone;

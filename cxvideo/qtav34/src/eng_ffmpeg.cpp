@@ -47,6 +47,16 @@ static void cxSetNetResilience(AVDictionary** opts)
     av_dict_set(opts, "seg_max_retry", "5", 0);       // HLS 分片失败重试
 }
 
+/* open 失败定位: 把 libavformat 的 rc 翻成可读原因(仅失败路径, 不刷屏). */
+static void cxLogOpenFail(int rc, const QString& url)
+{
+    char eb[128];
+    eb[0] = '\0';
+    av_strerror(rc, eb, sizeof(eb));
+    fprintf(stderr, "[cxvideo] ffmpeg open fail rc=%d (%s) url=%s\n",
+            rc, eb, qToUtf8(url).data());
+}
+
 struct CxFFmpegOpenCtx {
     CxFFmpegOpenCtx() : gen(0), cancel(false), pAbort(0), sinkAlive(true), sink(0) {}
     QString url;
@@ -192,11 +202,14 @@ bool CXEngineFfmpeg::open(const QString& url)
     const int openRc = avformat_open_input(&fmt, ba.data(), 0, &opts);
     if (opts) av_dict_free(&opts);
     if (openRc < 0) {
+        cxLogOpenFail(openRc, m_url);
         emit noticedError((int)CxErrOpenFail, m_url);
         return false;
     }
     m_fmtCtx = fmt;
-    if (avformat_find_stream_info(fmt, 0) < 0) {
+    const int infoRc = avformat_find_stream_info(fmt, 0);
+    if (infoRc < 0) {
+        cxLogOpenFail(infoRc, m_url);
         emit noticedError((int)CxErrOpenFail, m_url);
         close();
         return false;
@@ -937,6 +950,7 @@ void CXEngineFfmpeg::customEvent(CustomEventBase* e)
         if (rc < 0 || fmt == 0) {
             if (fmt) avformat_close_input(&fmt);
             m_openState.ready = false;
+            cxLogOpenFail(rc, m_url);
             emit noticedError((int)CxErrOpenFail, m_url);
             return;
         }

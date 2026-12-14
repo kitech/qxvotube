@@ -404,6 +404,16 @@ static const long kBufLowMs = 1000;
 static const long kBufResumeMs = 4000;
 static const int kBufLowTicks = 2;
 
+/* 视频缓存源地址失效(403/404/410):连接线程 → 主线程重新解析. */
+const EventType34 CacheOriginStaleEventType = toEventType34(QEvent::User + 140);
+
+class CacheOriginStaleEvent : public CustomEventBase {
+public:
+    CacheOriginStaleEvent(const QString& k)
+        : CustomEventBase(CacheOriginStaleEventType), key(k) {}
+    QString key;
+};
+
 // sticonShowStatusMessage 使用的托盘实例（MainWindow 创建/销毁时维护，不导出）
 static SystemTrayIcon* s_trayIcon = 0;
 
@@ -523,6 +533,10 @@ MainWindow::MainWindow(QWidget* parent)
     filecache::init(dataDir);
     thumbcache::refreshImageLimit();   /* GUI 线程读配置,泵线程只读原子值 */
     filecache::requestTrim(filecache::coversDir(), thumbcache::imageLimitBytes());
+    /* 源地址失效:连接线程只投事件, 主线程重新解析并继续走代理. */
+    VideoCache::instance()->setOriginStaleCb([this](const QString& key) {
+        QApplication::postEvent(this, new CacheOriginStaleEvent(key));
+    });
 
     setGeometry(100, 50, 980, 640);
     /* mac/Qt4:布局最小宽可能把窗口顶到数屏宽 → 解除布局尺寸约束 */
@@ -552,6 +566,7 @@ MainWindow::MainWindow(QWidget* parent)
 
 MainWindow::~MainWindow() {
     s_trayIcon = 0;
+    VideoCache::instance()->setOriginStaleCb(nullptr);
     EventPoller::stop();          // 先停泵线程，再关库（qldox mainwindow.cpp:943-945 顺序）
     filecache::shutdown();        // 停后台 trim 线程(有界 join)
     Storage::instance().close();
@@ -2162,6 +2177,8 @@ void MainWindow::onVideoActivated(const QString& id)
     m_netAutoKey = QString();
     m_netAutoTries = 0;
     m_netAutoPending = false;
+    m_cacheRefreshKey = QString();
+    m_cacheRefreshTries = 0;
     m_pendingSeekMs = -1;
     m_netRecoverPos = -1;
     /* 双击/连续点击同一条:起播阶段 state 可能仍是 Stopped,提前去抖. */
@@ -4385,6 +4402,24 @@ void MainWindow::onAutoReplay()
     replayCurrent();
 }
 
+/* 源地址失效(403/404/410):重新解析并刷新缓存源地址, 仍通过本地代理播放. */
+void MainWindow::onCacheOriginStale(const QString& key)
+{
+    if (!m_videoMode || m_curProv == 0) return;
+    if (key != m_curPlayId) return;               /* 已切走 */
+    if (m_cacheRefreshKey != key) {
+        m_cacheRefreshKey = key;
+        m_cacheRefreshTries = 0;
+    }
+    if (m_cacheRefreshTries >= 2) return;
+    ++m_cacheRefreshTries;
+    fprintf(stderr, "[cache.video] origin stale, re-resolve id=%s try=%d\n",
+            qToUtf8(key).data(), m_cacheRefreshTries);
+    SharedStatusBar::instance()->showMessage(
+        qFromUtf8("播放地址已失效，正在重新解析…"), 4000);
+    replayCurrent();
+}
+
 void MainWindow::onPlayerDuration(long ms)
 {
     m_durMs = ms;
@@ -4947,6 +4982,11 @@ void MainWindow::dropEvent(QDropEvent* e)
 
 void MainWindow::customEvent(CustomEventBase* event)
 {
+    if (event->type() == CacheOriginStaleEventType) {
+        CacheOriginStaleEvent* e = static_cast<CacheOriginStaleEvent*>(event);
+        onCacheOriginStale(e->key);
+        return;
+    }
     if (event->type() == LocalVideoScanEventType) {
         LocalVideoScanEvent* e = static_cast<LocalVideoScanEvent*>(event);
         if (e->gen != m_gridGen) return;
@@ -5267,6 +5307,11 @@ void MainWindow::customEvent(CustomEventBase* event)
                 if (isHttp && !isLive && m_videoMode) {
                     QString provId;
                     if (m_curProv) provId = m_curProv->id();
+                    /* 重新解析到的新地址先写回已有 token, 再建立新代理 URL. */
+                    if (!provId.isEmpty() && !m_curPlayId.isEmpty())
+                        VideoCache::instance()->updateOriginUrl(
+                            provId, m_curPlayId, m_curQuality,
+                            m_audioOnly, t.url);
                     const QString cached = VideoCache::instance()->proxyUrlFor(
                         provId, e->chipKey, m_curQuality, m_audioOnly,
                         t.url, e->referer, playUa, e->proxy);

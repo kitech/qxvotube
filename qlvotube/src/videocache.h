@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string>
 #include <vector>
+#include <functional>
 
 struct VideoCacheEntry {
     QString id;
@@ -47,6 +48,8 @@ public:
                          const QString& filePath);
     /* 诊断: 内存计数(QLVOTUBE_MEMLOG 用). */
     QString debugStats() const;
+    /* 源地址失效(403/404/410)时回调;在连接线程触发, 回调需自行跨线程投递. */
+    void setOriginStaleCb(std::function<void(const QString& key)> cb);
     /* 播放时发现“缓存成品”明显短于预期: 丢弃该条目(仅 completed 时生效). */
     bool invalidateCompletedEntry(const QString& provider, const QString& videoId,
                                   const QString& quality, bool audioOnly);
@@ -156,6 +159,7 @@ private:
     QMap<QString, pthread_mutex_t*> m_segLocks; /* 分片路径 -> 下载互斥(去重) */
     QMap<QString, int> m_segLockRefs;           /* 分片路径 -> 引用计数 */
     int m_nextToken;
+    std::function<void(const QString& key)> m_originStaleCb; /* 源地址失效通知 */
 };
 
 #endif // VIDEOCACHE_H

@@ -236,7 +236,13 @@ static bool sendAll(int fd, const char* data, size_t n)
     size_t off = 0;
     while (off < n) {
         ssize_t sn = ::send(fd, data + off, n - off, MSG_NOSIGNAL);
-        if (sn <= 0) return false;
+        if (sn < 0 && errno == EINTR) continue;   /* 信号打断不算失败 */
+        if (sn <= 0) {
+            fprintf(stderr,
+                    "[cache.video] send failed fd=%d errno=%d (%s) %zu/%zu\n",
+                    fd, errno, strerror(errno), off, n);
+            return false;
+        }
         off += (size_t)sn;
     }
     return true;
@@ -245,7 +251,12 @@ static bool sendAll(int fd, const char* data, size_t n)
 static bool sendStr(int fd, const QString& s)
 {
     const QByteArray b = qToUtf8(s);
-    return sendAll(fd, b.data(), (size_t)b.size());
+    /* Qt3 的 qToUtf8 走 QCString, size() 含结尾 NUL: 直接发会把一个 0x00
+     * 插到响应头之后, 成为响应体第一个字节 → 播放器 probe 失败
+     * (ffmpeg: Invalid data found when processing input). 末字节是 NUL 就去掉. */
+    size_t n = (size_t)b.size();
+    if (n > 0 && b.data()[n - 1] == '\0') --n;
+    return sendAll(fd, b.data(), n);
 }
 
 /* HTTP/1.1 chunked 分块: 无总长时让客户端能识别“上游中断”而非正常 EOF. */
@@ -485,6 +496,13 @@ VideoCache* VideoCache::instance()
 
 bool VideoCache::enabled() const { return m_enabled; }
 void VideoCache::setEnabled(bool on) { m_enabled = on; }
+
+void VideoCache::setOriginStaleCb(std::function<void(const QString& key)> cb)
+{
+    pthread_mutex_lock(&m_mu);
+    m_originStaleCb = cb;
+    pthread_mutex_unlock(&m_mu);
+}
 qint64 VideoCache::maxBytes() const
 {
     pthread_mutex_lock((pthread_mutex_t*)&m_mu);   /* 与连接线程的读写串行 */
@@ -1296,13 +1314,14 @@ struct HeaderCtx {
     int statusCode;
     bool chunked;      /* 源站 Transfer-Encoding: chunked */
     QString contentType;
+    QString lineBuf;   /* 跨回调的半行缓存: 回调不保证"一次=一整行" */
 };
 
-static size_t curlHeaderCb(char* ptr, size_t size, size_t nmemb, void* userdata)
+/* 解析单行响应头(行尾 \r 由 trimWs 去掉). */
+static void parseHeaderLine(HeaderCtx* h, const QString& lineIn)
 {
-    HeaderCtx* h = (HeaderCtx*)userdata;
-    const size_t n = size * nmemb;
-    QString line = trimWs(QString::fromUtf8(qbaFromData(ptr, (int)n)));
+    const QString line = trimWs(lineIn);
+    if (line.isEmpty()) return;
     const QString lower = qToLower(line);
     const QString cl = qFromUtf8("content-length:");
     const QString cr = qFromUtf8("content-range:");
@@ -1334,6 +1353,24 @@ static size_t curlHeaderCb(char* ptr, size_t size, size_t nmemb, void* userdata)
         int sp = qIndexOf(line, qFromUtf8(" "));
         if (sp >= 0) h->statusCode = line.mid(sp + 1, 3).toInt();
     }
+}
+
+static size_t curlHeaderCb(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    HeaderCtx* h = (HeaderCtx*)userdata;
+    const size_t n = size * nmemb;
+    /* libcurl 的 header 回调按字节片给数据: 一次可能多行, 也可能把一行切开.
+     * 必须跨回调拼行; 否则下一行残片会被并进上一个头的值里, 发出无冒号的
+     * 非法响应头(实测 curl: Header without colon, cr 被解析成 0/n). */
+    h->lineBuf += QString::fromUtf8(qbaFromData(ptr, (int)n));
+    for (;;) {
+        const int nl = qIndexOf(h->lineBuf, qFromUtf8("\n"));
+        if (nl < 0) break;
+        const QString one = h->lineBuf.left(nl);
+        h->lineBuf = h->lineBuf.mid(nl + 1);
+        parseHeaderLine(h, one);
+    }
+    if (h->lineBuf.length() > 8192) h->lineBuf = QString();  /* 防御: 无换行超长 */
     return n;
 }
 
@@ -1364,7 +1401,12 @@ static void sendRespHeaders(StreamCtx* s)
 {
     if (s->headersSent) return;
     s->headersSent = true;
-    const bool partial = (s->hdr->rangeStart >= 0 && s->hdr->rangeTotal > 0);
+    /* 只有源站真回 206 才是区间响应; 源站在 200 里附带 Content-Range 时
+     * 不能改写成 206 —— 播放器会按"可 seek 分段"解析, 与实际响应不符. */
+    const bool partial = (s->hdr->statusCode == 206
+                          && s->hdr->rangeStart >= 0
+                          && s->hdr->rangeEnd >= s->hdr->rangeStart
+                          && s->hdr->rangeTotal > 0);
     bool hasLen = false;
     QString resp;
     if (s->hdr->statusCode >= 400) {
@@ -1443,6 +1485,15 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
         sendRespHeaders(s);
     }
     if (s->headOnly) return n;
+    /* 先发客户端再写缓存: 慢盘不阻塞播放, 且 .dat 不会出现"已写未发"的块. */
+    if (s->chunked) {
+        if (!sendChunk(s->clientFd, ptr, n)) { s->ok = false; return 0; }
+    } else if (!sendAll(s->clientFd, ptr, n)) {
+        s->ok = false;
+        return 0;
+    }
+    const qint64 cacheAt = s->offset + s->written;
+    s->written += (qint64)n;
     if (s->cacheable && !s->cacheFp) {
         /* 惰性打开: 错误响应(403 等)不产生空 .dat */
         s->cacheFp = ::fopen(qToStd(s->datPath).c_str(), "rb+");
@@ -1450,7 +1501,7 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
         if (!s->cacheFp) s->cacheWriteOk = false;
     }
     if (s->cacheFp) {
-        if (::fseek(s->cacheFp, (long)(s->offset + s->written), SEEK_SET) != 0) {
+        if (::fseek(s->cacheFp, (long)cacheAt, SEEK_SET) != 0) {
             fprintf(stderr, "[cache.video] cache seek failed\n");
             ::fclose(s->cacheFp);
             s->cacheFp = NULL;
@@ -1471,17 +1522,6 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
             }
         }
     }
-    if (s->chunked) {
-        if (!sendChunk(s->clientFd, ptr, n)) { s->ok = false; return 0; }
-    } else {
-        size_t off = 0;
-        while (off < n) {
-            ssize_t sn = ::send(s->clientFd, ptr + off, n - off, MSG_NOSIGNAL);
-            if (sn <= 0) { s->ok = false; return 0; }
-            off += (size_t)sn;
-        }
-    }
-    s->written += (qint64)n;
     return n;
 }
 
@@ -1657,6 +1697,24 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
             qToStd(e.id).c_str(), qToStd(e.quality).c_str(), e.audioOnly ? 1 : 0,
             qToStd(rangeHeader).c_str(), qToStd(origin).c_str());
     CURLcode rc = curl_easy_perform(curl);
+    /* 同一地址瞬时重试一次:只在尚未向客户端发出任何数据时. */
+    if (ctx.ok && !ctx.headersSent && !ctx.isManifest
+        && (rc != CURLE_OK || hdr.statusCode >= 500)) {
+        fprintf(stderr, "[cache.video] retry once id=%s rc=%d http=%d\n",
+                qToStd(e.id).c_str(), (int)rc, (int)hdr.statusCode);
+        hdr.contentLength = -1; hdr.rangeStart = -1; hdr.rangeEnd = -1;
+        hdr.rangeTotal = -1; hdr.statusCode = 0; hdr.chunked = false;
+        ctx.written = 0;
+        ctx.chunked = false;
+        rc = curl_easy_perform(curl);
+    }
+    fprintf(stderr,
+            "[cache.video] done id=%s http=%d rc=%d body=%lld sent=%d "
+            "cl=%lld cr=%lld-%lld/%lld\n",
+            qToStd(e.id).c_str(), (int)hdr.statusCode, (int)rc,
+            (long long)ctx.written, ctx.headersSent ? 1 : 0,
+            (long long)hdr.contentLength, (long long)hdr.rangeStart,
+            (long long)hdr.rangeEnd, (long long)hdr.rangeTotal);
     if (hdrs) curl_slist_free_all(hdrs);
     if (ctx.cacheFp) { ::fflush(ctx.cacheFp); ::fclose(ctx.cacheFp); ctx.cacheFp = NULL; }
     if (ctx.isManifest) {
@@ -1685,8 +1743,17 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     /* 正常结束才发 chunked 终止块; 上游失败/客户端断开则不发, 并 RST. */
     if (!headOnly && ctx.chunked && ctx.headersSent && ctx.ok && rc == CURLE_OK)
         sendStr(fd, qFromUtf8("0\r\n\r\n"));
-    if (!headOnly && ctx.headersSent && rc != CURLE_OK)
+    /* 客户端已断开(ctx.ok=false)时普通关闭, 避免 RST 丢弃在途数据. */
+    if (!headOnly && ctx.headersSent && ctx.ok && rc != CURLE_OK)
         abortiveClose(fd);
+    /* 源地址失效:通知主线程重新解析, 仍走代理. */
+    if (hdr.statusCode == 403 || hdr.statusCode == 404 || hdr.statusCode == 410) {
+        std::function<void(const QString&)> cb;
+        pthread_mutex_lock(&m_mu);
+        cb = m_originStaleCb;
+        pthread_mutex_unlock(&m_mu);
+        if (cb) cb(key);
+    }
 
     /* 中断也提交已完整覆盖的块: 暂停/seek/网络错误不再丢掉整段进度. */
     if (!headOnly && ctx.cacheable && ctx.cacheWriteOk && ctx.written > 0
@@ -2318,7 +2385,7 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
 
     if (!headOnly && sctx.chunked && sctx.headersSent && sctx.ok && rc == CURLE_OK)
         sendStr(fd, qFromUtf8("0\r\n\r\n"));
-    if (!headOnly && sctx.headersSent && rc != CURLE_OK)
+    if (!headOnly && sctx.headersSent && sctx.ok && rc != CURLE_OK)
         abortiveClose(fd);
 
     if (headOnly && !sctx.headersSent && hdr.statusCode > 0) {
