@@ -220,6 +220,8 @@ private:
     int m_netAutoTries = 0;          /* 已播后网络错误自动重连次数 */
     QString m_netAutoKey;            /* 自动重连所属视频 id */
     bool m_netAutoPending = false;   /* 已排队一次自动重连 */
+    QString m_lastActivatedId;       /* 最近一次卡片点击 id(防双击重播) */
+    long long m_lastActivatedMs = 0;
     /* 当前播放来源:决定 advanceNext 走哪条队列(修复 argv 被恢复队列抢占) */
     enum PlaySource { SrcNone, SrcVideoQueue, SrcArgv, SrcPlaylist };
     PlaySource m_playSource = SrcNone;

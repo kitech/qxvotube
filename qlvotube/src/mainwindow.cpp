@@ -2157,12 +2157,32 @@ void MainWindow::onVideoActivated(const QString& id)
     m_netAutoKey = QString();
     m_netAutoTries = 0;
     m_netAutoPending = false;
+    m_pendingSeekMs = -1;
+    m_netRecoverPos = -1;
+    /* 双击/连续点击同一条:起播阶段 state 可能仍是 Stopped,提前去抖. */
+    {
+        const long long nowMs = wallMs();
+        if (id == m_lastActivatedId && nowMs - m_lastActivatedMs < 500)
+            return;
+        m_lastActivatedId = id;
+        m_lastActivatedMs = nowMs;
+    }
     const bool isLocal = id.startsWith(qFromUtf8("local:"));
     if (!m_curProv && m_netTvRegion.isEmpty() && !isLocal && !m_favMode) return;   /* 网络电视/本地视频/收藏为内置旁路,无需当前 provider */
     /* 已在当前播放队列中:复用队列,避免重建后列表跳回顶部/重复 */
     if (m_videoMode) {
         for (int i = 0; i < (int)m_videoIds.size(); ++i)
             if (m_videoIds[i] == id) {
+                /* 同一项正在播放/暂停:只回播放页,避免双击/重复点击重播 */
+                const bool samePlaying =
+                    (i == m_videoIdx) && (id == m_curPlayId)
+                    && m_player != 0 && !m_playFinished
+                    && (m_player->state() == CxPlaying
+                        || m_player->state() == CxPaused);
+                if (samePlaying) {
+                    switchToPlayerView(true);
+                    return;
+                }
                 playVideoAt(i);
                 return;
             }
@@ -2326,6 +2346,11 @@ void MainWindow::playVideoAt(int index)
     m_playSource = SrcVideoQueue;
     m_netRecoverPos = -1;
     const QString id = m_videoIds[index];
+    /* 切换视频先清旧位置:避免旧会话 error 把新视频 seek 到旧断点. */
+    m_lastPosMs = -1;
+    m_lastPosWallMs = 0;
+    m_stallSec = -1;
+    m_stallRetried = false;
     /* 播放条作者入口: local/livetv 无 uid → 清空 */
     {
         QString uid;
@@ -3672,14 +3697,25 @@ void MainWindow::advanceNext(bool fromAuto)
     if (m_playSource != SrcArgv && m_playSource != SrcPlaylist
         && m_videoMode && !m_videoIds.empty()) {
         const int n = (int)m_videoIds.size();
+        if (!fromAuto) {
+            /* 手动 next:取消待执行的自动重连/残留 seek */
+            m_netAutoPending = false;
+            m_pendingSeekMs = -1;
+            m_netRecoverPos = -1;
+        }
+        if (n <= 1 && !fromAuto) {
+            SharedStatusBar::instance()->showMessage(
+                qFromUtf8("只有一个视频"), 2000);
+            return;
+        }
         if (m_shuffle && n > 1) {
             int nx = m_videoIdx;
             while (nx == m_videoIdx) nx = std::rand() % n;
             playVideoAt(nx);
             return;
         }
-        if (m_repeatMode == 2 && m_videoIdx >= 0) {
-            playVideoAt(m_videoIdx);     /* 单曲重播 */
+        if (m_repeatMode == 2 && fromAuto && m_videoIdx >= 0) {
+            playVideoAt(m_videoIdx);     /* 单曲重播:仅自然播完 */
             return;
         }
         int nx = m_videoIdx + 1;
@@ -4202,7 +4238,9 @@ void MainWindow::onPlayerPosition(long ms)
 
 void MainWindow::onAutoReplay()
 {
+    if (!m_netAutoPending) return;          /* 用户已切换/取消 */
     m_netAutoPending = false;
+    if (m_netAutoKey != m_curPlayId) return;/* 已不是出错的那条 */
     replayCurrent();
 }
 
@@ -4479,8 +4517,8 @@ void MainWindow::onPlayerError(int code, const QString& msg)
         return;   /* 非致命:音频回退 silent / seek 超界,不自动跳集 */
     const long dur = m_durMs > 0 ? m_durMs
                                  : (m_player ? m_player->duration() : 0);
-    const long pos = (m_lastPosMs >= 0) ? m_lastPosMs
-                                        : (m_player ? m_player->position() : 0);
+    /* 只用当前会话的位置: m_player->position() 可能是旧会话残留. */
+    const long pos = (m_lastPosMs >= 0) ? m_lastPosMs : 0;
     /* 已播一段后的引擎读错误:优先自动重连一次,避免签名过期/网络抖动停在 4-5 分钟. */
     if (code == (int)CxErrEngine && pos > 3000) {
         m_netRecoverPos = pos;
@@ -4625,6 +4663,14 @@ void MainWindow::onPrev()
     if (m_playSource != SrcArgv && m_playSource != SrcPlaylist
         && m_videoMode && !m_videoIds.empty()) {
         const int n = (int)m_videoIds.size();
+        m_netAutoPending = false;
+        m_pendingSeekMs = -1;
+        m_netRecoverPos = -1;
+        if (n <= 1) {
+            SharedStatusBar::instance()->showMessage(
+                qFromUtf8("只有一个视频"), 2000);
+            return;
+        }
         playVideoAt((m_videoIdx - 1 + n) % n);   /* 回绕,与音频一致 */
         return;
     }
