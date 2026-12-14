@@ -44,6 +44,7 @@ static void cxSetNetResilience(AVDictionary** opts)
     av_dict_set(opts, "reconnect_max_retries", "4", 0);
     av_dict_set(opts, "reconnect_delay_total_max", "20", 0);
     av_dict_set(opts, "rw_timeout", "12000000", 0);   // 12s 读超时
+    av_dict_set(opts, "seg_max_retry", "5", 0);       // HLS 分片失败重试
 }
 
 struct CxFFmpegOpenCtx {

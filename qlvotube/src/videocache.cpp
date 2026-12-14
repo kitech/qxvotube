@@ -232,6 +232,26 @@ static bool sendStr(int fd, const QString& s)
     return sendAll(fd, b.data(), (size_t)b.size());
 }
 
+/* HTTP/1.1 chunked 分块: 无总长时让客户端能识别“上游中断”而非正常 EOF. */
+static bool sendChunk(int fd, const char* p, size_t n)
+{
+    char hdr[32];
+    const int hl = ::snprintf(hdr, sizeof(hdr), "%zx\r\n", n);
+    if (hl <= 0) return false;
+    if (!sendAll(fd, hdr, (size_t)hl)) return false;
+    if (!sendAll(fd, p, n)) return false;
+    return sendAll(fd, "\r\n", 2);
+}
+
+/* 上游中途失败: RST 关闭, 让播放器按网络错误重连, 而不是把短包当 EOF. */
+static void abortiveClose(int fd)
+{
+    struct linger lg;
+    lg.l_onoff = 1;
+    lg.l_linger = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+}
+
 static QString readLine(int fd)
 {
     QString out;
@@ -1210,6 +1230,15 @@ static QString parseRequestTarget(const QString& reqLine)
 
 void VideoCache::handleClient(int fd)
 {
+    /* 暂停/死连接不能永久占线程和 HLS 分片锁. */
+    struct timeval rtv;
+    rtv.tv_sec = 15;
+    rtv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    struct timeval stv;
+    stv.tv_sec = 30;
+    stv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
     const QString reqLine = readLine(fd);
     if (reqLine.isEmpty()) return;
     const bool headOnly = qToLower(reqLine.left(5)) == qFromUtf8("head ");
@@ -1248,6 +1277,7 @@ struct HeaderCtx {
     qint64 rangeEnd;
     qint64 rangeTotal;
     int statusCode;
+    bool chunked;      /* 源站 Transfer-Encoding: chunked */
     QString contentType;
 };
 
@@ -1260,8 +1290,12 @@ static size_t curlHeaderCb(char* ptr, size_t size, size_t nmemb, void* userdata)
     const QString cl = qFromUtf8("content-length:");
     const QString cr = qFromUtf8("content-range:");
     const QString ct = qFromUtf8("content-type:");
+    const QString te = qFromUtf8("transfer-encoding:");
     if (qToLower(line.left(cl.length())) == cl) {
         h->contentLength = parseI64Str(trimWs(line.mid(cl.length())), NULL);
+    } else if (qToLower(line.left(te.length())) == te) {
+        if (qIndexOf(qToLower(line.mid(te.length())), qFromUtf8("chunked")) >= 0)
+            h->chunked = true;
     } else if (qToLower(line.left(cr.length())) == cr) {
         /* bytes start-end/total */
         QString v = trimWs(line.mid(cr.length()));
@@ -1304,6 +1338,7 @@ struct StreamCtx {
     qint64 totalSize;
     bool cacheable;
     bool cacheWriteOk; /* fwrite/fflush 成功才允许标记块已缓存 */
+    bool chunked;      /* 无 Content-Length: 用 chunked framing 可检测截断 */
     bool isManifest;   /* 首块为 #EXTM3U: 改走 HLS manifest 流程 */
     QString datPath;
 };
@@ -1313,6 +1348,7 @@ static void sendRespHeaders(StreamCtx* s)
     if (s->headersSent) return;
     s->headersSent = true;
     const bool partial = (s->hdr->rangeStart >= 0 && s->hdr->rangeTotal > 0);
+    bool hasLen = false;
     QString resp;
     if (s->hdr->statusCode >= 400) {
         /* 源站错误(403 过期/404/410 等)原样透传: 播放器据此报错并触发
@@ -1324,6 +1360,7 @@ static void sendRespHeaders(StreamCtx* s)
             resp += qFromUtf8("Content-Length: ");
             resp += qLL((qint64)s->hdr->contentLength);
             resp += qFromUtf8("\r\n");
+            hasLen = true;
         }
     } else if (partial) {
         resp += qFromUtf8("HTTP/1.1 206 Partial Content\r\n");
@@ -1341,6 +1378,7 @@ static void sendRespHeaders(StreamCtx* s)
             resp += qFromUtf8("Content-Length: ");
             resp += qLL((qint64)len);
             resp += qFromUtf8("\r\n");
+            hasLen = true;
         }
     } else {
         resp += qFromUtf8("HTTP/1.1 200 OK\r\n");
@@ -1348,7 +1386,13 @@ static void sendRespHeaders(StreamCtx* s)
             resp += qFromUtf8("Content-Length: ");
             resp += qLL((qint64)s->hdr->contentLength);
             resp += qFromUtf8("\r\n");
+            hasLen = true;
         }
+    }
+    /* 无总长必须 chunked: 否则上游中断会被客户端当成正常结束. */
+    if (!hasLen && !s->headOnly) {
+        resp += qFromUtf8("Transfer-Encoding: chunked\r\n");
+        s->chunked = true;
     }
     resp += qFromUtf8("Accept-Ranges: bytes\r\n");
     resp += qFromUtf8("Content-Type: ");
@@ -1362,6 +1406,7 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
     StreamCtx* s = (StreamCtx*)userdata;
     const size_t n = size * nmemb;
     if (!s || !s->ok) return 0;
+    if (n == 0) return 0;   /* 空块不能发 0 终止块 */
     if (!s->headersSent) {
         /* 内容嗅探: 无 .m3u8 后缀的 HLS manifest 也要走缓存/重写流程.
          * 先不向客户端发任何数据, 中止本连接后由调用方改走 HLS. */
@@ -1409,11 +1454,15 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
             }
         }
     }
-    size_t off = 0;
-    while (off < n) {
-        ssize_t sn = ::send(s->clientFd, ptr + off, n - off, MSG_NOSIGNAL);
-        if (sn <= 0) { s->ok = false; return 0; }
-        off += (size_t)sn;
+    if (s->chunked) {
+        if (!sendChunk(s->clientFd, ptr, n)) { s->ok = false; return 0; }
+    } else {
+        size_t off = 0;
+        while (off < n) {
+            ssize_t sn = ::send(s->clientFd, ptr + off, n - off, MSG_NOSIGNAL);
+            if (sn <= 0) { s->ok = false; return 0; }
+            off += (size_t)sn;
+        }
     }
     s->written += (qint64)n;
     return n;
@@ -1452,7 +1501,22 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     int blockCount = 0;
     readMapLocked(prefix, bits, blockCount);
     VideoCacheEntry* cur = findEntryLocked(key);
-    if (cur) { cur->accessedAt = nowMs(); totalKnown = cur->totalSize; }
+    if (cur) {
+        cur->accessedAt = nowMs();
+        totalKnown = cur->totalSize;
+        /* completed 条目必须与磁盘文件等长; 旧版本截断数据直接作废. */
+        if (cur->completed && totalKnown > 0) {
+            struct stat st;
+            if (::stat(qToStd(datPath).c_str(), &st) != 0
+                || (qint64)st.st_size < totalKnown) {
+                removeEntryFilesLocked(key);
+                cur = 0;
+                totalKnown = -1;
+                bits.clear();
+                blockCount = 0;
+            }
+        }
+    }
     pthread_mutex_unlock(&m_mu);
 
     if (totalKnown > 0 && reqEnd < 0) reqEnd = totalKnown - 1;
@@ -1516,6 +1580,7 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     }
     HeaderCtx hdr;
     hdr.contentLength = -1; hdr.rangeStart = -1; hdr.rangeEnd = -1; hdr.rangeTotal = -1; hdr.statusCode = 0;
+    hdr.chunked = false;
     StreamCtx ctx;
     ctx.clientFd = fd;
     ctx.cacheFp = NULL;
@@ -1533,6 +1598,7 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     ctx.totalSize = totalKnown;
     ctx.cacheable = true;
     ctx.cacheWriteOk = true;
+    ctx.chunked = false;
     ctx.isManifest = false;
     ctx.datPath = datPath;
 
@@ -1599,7 +1665,14 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
     }
     curl_easy_cleanup(curl);
 
-    if (rc == CURLE_OK && ctx.cacheable && ctx.cacheWriteOk && ctx.written >= 0
+    /* 正常结束才发 chunked 终止块; 上游失败/客户端断开则不发, 并 RST. */
+    if (!headOnly && ctx.chunked && ctx.headersSent && ctx.ok && rc == CURLE_OK)
+        sendStr(fd, qFromUtf8("0\r\n\r\n"));
+    if (!headOnly && ctx.headersSent && rc != CURLE_OK)
+        abortiveClose(fd);
+
+    /* 中断也提交已完整覆盖的块: 暂停/seek/网络错误不再丢掉整段进度. */
+    if (!headOnly && ctx.cacheable && ctx.cacheWriteOk && ctx.written > 0
         && (hdr.statusCode == 200 || hdr.statusCode == 206)) {
         pthread_mutex_lock(&m_mu);
         VideoCacheEntry* ce = findEntryLocked(key);
@@ -1608,25 +1681,25 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
         readMapLocked(prefix, bits2, blockCount2);
         qint64 total = hdr.rangeTotal > 0 ? hdr.rangeTotal : (hdr.contentLength > 0 && ctx.offset == 0 ? hdr.contentLength : totalKnown);
         if (total <= 0 && ctx.offset == 0 && rc == CURLE_OK && ctx.written > 0
-            && hdr.statusCode == 200)
-            total = ctx.written;   /* 无 Content-Length(chunked): 完整响应结束即总长 */
+            && hdr.statusCode == 200 && hdr.chunked)
+            total = ctx.written;   /* 源站 chunked 正常终止: 总长=已收字节 */
         if (ce && total > 0) ce->totalSize = total;
-        int newBlockCount = (total > 0) ? (int)((total + blockSize - 1) / blockSize) : blockCount2;
+        const qint64 end = ctx.offset + ctx.written;
+        int newBlockCount = (total > 0) ? (int)((total + blockSize - 1) / blockSize)
+                                        : (int)((end + blockSize - 1) / blockSize);
         if (newBlockCount < blockCount2) newBlockCount = blockCount2;
         if ((int)bits2.size() < (newBlockCount + 7) / 8) bits2.resize((size_t)((newBlockCount + 7) / 8), 0);
         /* mark fully covered blocks */
         const qint64 start = ctx.offset;
-        const qint64 end = ctx.offset + ctx.written;
-        if (total > 0) {
-            int b0 = (int)(start / blockSize);
-            int b1 = (int)((end - 1) / blockSize);
-            for (int b = b0; b <= b1; ++b) {
-                const qint64 bs = (qint64)b * blockSize;
-                const qint64 be = qMin64(bs + blockSize, total);
-                if (start <= bs && end >= be) setBlock(bits2, b);
-            }
-            writeMapLocked(prefix, bits2, newBlockCount);
+        int b0 = (int)(start / blockSize);
+        int b1 = (int)((end - 1) / blockSize);
+        for (int b = b0; b <= b1; ++b) {
+            const qint64 bs = (qint64)b * blockSize;
+            const qint64 be = (total > 0) ? qMin64(bs + blockSize, total)
+                                          : bs + blockSize;
+            if (start <= bs && end >= be) setBlock(bits2, b);
         }
+        writeMapLocked(prefix, bits2, newBlockCount);
         /* recompute cached size roughly */
         qint64 cached = 0;
         for (int b = 0; b < newBlockCount; ++b) {
@@ -2054,6 +2127,7 @@ struct SegCtx {
     FILE* fp;
     bool ok;
     bool writeOk;      /* tmp 写入/fflush 成功才允许 rename + 标记 */
+    bool chunked;
     bool headersSent;
     HeaderCtx* hdr;
 };
@@ -2063,20 +2137,32 @@ static size_t curlSegCb(char* ptr, size_t size, size_t nmemb, void* userdata)
     SegCtx* s = (SegCtx*)userdata;
     const size_t n = size * nmemb;
     if (!s || !s->ok) return 0;
+    if (n == 0) return 0;   /* 空块不能发 0 终止块 */
     if (!s->headersSent) {
         s->headersSent = true;
         QString resp;
+        qint64 len = -1;
+        if (s->hdr->statusCode == 206 && s->hdr->rangeStart >= 0
+            && s->hdr->rangeEnd >= s->hdr->rangeStart)
+            len = s->hdr->rangeEnd - s->hdr->rangeStart + 1;
+        else if (s->hdr->contentLength >= 0)
+            len = s->hdr->contentLength;
         if (s->hdr->statusCode >= 400) {
             resp += qFromUtf8("HTTP/1.1 ") + QString::number(s->hdr->statusCode)
                     + qFromUtf8(" Error\r\n");
-            if (s->hdr->contentLength >= 0)
-                resp += qFromUtf8("Content-Length: ")
-                        + qLL((qint64)s->hdr->contentLength) + qFromUtf8("\r\n");
+            if (len >= 0)
+                resp += qFromUtf8("Content-Length: ") + qLL(len) + qFromUtf8("\r\n");
         } else {
             resp += qFromUtf8("HTTP/1.1 200 OK\r\nContent-Type: ");
             resp += s->hdr->contentType.isEmpty()
                         ? qFromUtf8("application/octet-stream") : s->hdr->contentType;
             resp += qFromUtf8("\r\n");
+            if (len >= 0) {
+                resp += qFromUtf8("Content-Length: ") + qLL(len) + qFromUtf8("\r\n");
+            } else {
+                resp += qFromUtf8("Transfer-Encoding: chunked\r\n");
+                s->chunked = true;
+            }
         }
         resp += qFromUtf8("Connection: close\r\n\r\n");
         if (!sendStr(s->fd, resp)) { s->ok = false; return 0; }
@@ -2088,11 +2174,15 @@ static size_t curlSegCb(char* ptr, size_t size, size_t nmemb, void* userdata)
             s->writeOk = false;
         }
     }
-    size_t off = 0;
-    while (off < n) {
-        const ssize_t sn = ::send(s->fd, ptr + off, n - off, MSG_NOSIGNAL);
-        if (sn <= 0) { s->ok = false; return 0; }
-        off += (size_t)sn;
+    if (s->chunked) {
+        if (!sendChunk(s->fd, ptr, n)) { s->ok = false; return 0; }
+    } else {
+        size_t off = 0;
+        while (off < n) {
+            const ssize_t sn = ::send(s->fd, ptr + off, n - off, MSG_NOSIGNAL);
+            if (sn <= 0) { s->ok = false; return 0; }
+            off += (size_t)sn;
+        }
     }
     return n;
 }
@@ -2151,11 +2241,13 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
     hdr.rangeEnd = -1;
     hdr.rangeTotal = -1;
     hdr.statusCode = 0;
+    hdr.chunked = false;
     SegCtx sctx;
     sctx.fd = fd;
     sctx.fp = fp;
     sctx.ok = true;
     sctx.writeOk = true;
+    sctx.chunked = false;
     sctx.headersSent = false;
     sctx.hdr = &hdr;
 
@@ -2205,6 +2297,11 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
     fp = NULL;
     curl_easy_cleanup(curl);
 
+    if (!headOnly && sctx.chunked && sctx.headersSent && sctx.ok && rc == CURLE_OK)
+        sendStr(fd, qFromUtf8("0\r\n\r\n"));
+    if (!headOnly && sctx.headersSent && rc != CURLE_OK)
+        abortiveClose(fd);
+
     if (headOnly && !sctx.headersSent && hdr.statusCode > 0) {
         QString resp = qFromUtf8("HTTP/1.1 ") + QString::number(hdr.statusCode)
                        + qFromUtf8(" Error\r\n");
@@ -2220,6 +2317,7 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
     if (!headOnly && canCache && rc == CURLE_OK && sctx.ok && sctx.writeOk
         && hdr.statusCode < 400
         && (hdr.statusCode == 200 || hdr.statusCode == 206)
+        && (hdr.contentLength >= 0 || hdr.chunked || hdr.rangeStart >= 0)
         && (sub.rangeStart < 0 || hdr.statusCode == 206)
         && ::rename(qToStd(tmpPath).c_str(), qToStd(finalPath).c_str()) == 0) {
         pthread_mutex_lock(&m_mu);
@@ -2259,6 +2357,10 @@ bool VideoCache::serveHlsCachedFile(int fd, const QString& finalPath,
         int bc = 0;
         readMapLocked(mapPrefix, bits, bc);
         hit = (idx >= 0 && idx < bc && hasBlock(bits, idx)) && fileExists(finalPath);
+        if (hit) {
+            struct stat st;
+            hit = (::stat(qToStd(finalPath).c_str(), &st) == 0 && st.st_size > 0);
+        }
     }
     pthread_mutex_unlock(&m_mu);
     if (!hit) return false;

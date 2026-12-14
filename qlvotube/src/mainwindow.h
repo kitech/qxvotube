@@ -153,6 +153,7 @@ private slots:
     void onRefreshBuffered();    // 独立定时器:缓冲进度与播放进度分开刷新
     void onMemLog();             // QLVOTUBE_MEMLOG=1:每 10s 输出内存诊断
     void onPlayerError(int code, const QString& msg);
+    void onAutoReplay();
     void onSeekRequested(int ms); // 与 PlayerBar::seekRequested(int) 同型
     void onSeekFlush();           // 150ms 合并到期:提交最终 seek
 
@@ -216,6 +217,9 @@ private:
     int m_stallSec = -1;             /* 已展示的停滞秒数(-1=未展示) */
     bool m_stallRetried = false;     /* 停滞自动恢复是否已尝试 */
     long m_netRecoverPos = -1;       /* 中途断流待重连位置(ms),-1=无 */
+    int m_netAutoTries = 0;          /* 已播后网络错误自动重连次数 */
+    QString m_netAutoKey;            /* 自动重连所属视频 id */
+    bool m_netAutoPending = false;   /* 已排队一次自动重连 */
     /* 当前播放来源:决定 advanceNext 走哪条队列(修复 argv 被恢复队列抢占) */
     enum PlaySource { SrcNone, SrcVideoQueue, SrcArgv, SrcPlaylist };
     PlaySource m_playSource = SrcNone;

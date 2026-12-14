@@ -2154,6 +2154,9 @@ void MainWindow::setPlaybarAuthor(const QString& uid)
 
 void MainWindow::onVideoActivated(const QString& id)
 {
+    m_netAutoKey = QString();
+    m_netAutoTries = 0;
+    m_netAutoPending = false;
     const bool isLocal = id.startsWith(qFromUtf8("local:"));
     if (!m_curProv && m_netTvRegion.isEmpty() && !isLocal && !m_favMode) return;   /* 网络电视/本地视频/收藏为内置旁路,无需当前 provider */
     /* 已在当前播放队列中:复用队列,避免重建后列表跳回顶部/重复 */
@@ -4197,6 +4200,12 @@ void MainWindow::onPlayerPosition(long ms)
     }
 }
 
+void MainWindow::onAutoReplay()
+{
+    m_netAutoPending = false;
+    replayCurrent();
+}
+
 void MainWindow::onPlayerDuration(long ms)
 {
     m_durMs = ms;
@@ -4217,6 +4226,11 @@ void MainWindow::onPlayerDuration(long ms)
             if (dropped)
                 SharedStatusBar::instance()->showMessageTyped(
                     qFromUtf8("缓存文件不完整(%1s/%2s)，已丢弃；请重播")
+                        .arg(ms / 1000).arg(expect / 1000),
+                    StatusError, 8000);
+            else
+                SharedStatusBar::instance()->showMessageTyped(
+                    qFromUtf8("源时长异常(%1s/%2s)，可能是试看片段或源不完整")
                         .arg(ms / 1000).arg(expect / 1000),
                     StatusError, 8000);
         }
@@ -4467,9 +4481,28 @@ void MainWindow::onPlayerError(int code, const QString& msg)
                                  : (m_player ? m_player->duration() : 0);
     const long pos = (m_lastPosMs >= 0) ? m_lastPosMs
                                         : (m_player ? m_player->position() : 0);
-    /* 已播一段后的引擎读错误:一律停在断点,不替用户跳集 */
+    /* 已播一段后的引擎读错误:优先自动重连一次,避免签名过期/网络抖动停在 4-5 分钟. */
     if (code == (int)CxErrEngine && pos > 3000) {
         m_netRecoverPos = pos;
+        if (m_netAutoKey != m_curPlayId) {
+            m_netAutoKey = m_curPlayId;
+            m_netAutoTries = 0;
+        }
+        if (!m_netAutoPending && m_netAutoTries < 2) {
+            ++m_netAutoTries;
+            m_netAutoPending = true;
+            m_pendingSeekMs = (int)pos;
+            if (m_player != 0) m_player->pause();
+            if (getenv("QLVOTUBE_DEBUG") != 0)
+                qDebug("net error: pos=%ld dur=%ld -> auto replay %d",
+                       pos, dur, m_netAutoTries);
+            SharedStatusBar::instance()->showMessageTyped(
+                qFromUtf8("播放中断（已播 %1/%2）：正在自动重连…")
+                    .arg(pos / 1000).arg(dur / 1000),
+                StatusInfo, 4000);
+            QTimer::singleShot(700, this, SLOT(onAutoReplay()));
+            return;
+        }
         if (m_player != 0) m_player->pause();
         if (getenv("QLVOTUBE_DEBUG") != 0)
             qDebug("net error: pos=%ld dur=%ld -> wait retry", pos, dur);
