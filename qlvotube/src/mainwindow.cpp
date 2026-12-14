@@ -5218,10 +5218,15 @@ void MainWindow::customEvent(CustomEventBase* event)
                 t.ncmId = 0;
                 t.albumId = 0;
             }
+            /* provider 未给 UA 时补统一 Chrome UA:缓存关闭/直连也能生效. */
+            const QString playUa = e->userAgent.isEmpty()
+                ? qxv::Fingerprint::chromeWeb(
+                      qFromUtf8("zh-CN,zh;q=0.9")).userAgent
+                : e->userAgent;
             if (m_player) {
                 CxNetOptions no;
                 no.referer = e->referer;
-                no.userAgent = e->userAgent;
+                no.userAgent = playUa;
                 no.proxy = e->proxy;
                 /* 网络电视频道:proxy 已由 effectiveProxy 决定(mustProxy=false 恒直连),
                  * 不再用 env 兜底,否则国内频道会被误注入代理 IP。
@@ -5264,7 +5269,7 @@ void MainWindow::customEvent(CustomEventBase* event)
                     if (m_curProv) provId = m_curProv->id();
                     const QString cached = VideoCache::instance()->proxyUrlFor(
                         provId, e->chipKey, m_curQuality, m_audioOnly,
-                        t.url, e->referer, e->userAgent, e->proxy);
+                        t.url, e->referer, playUa, e->proxy);
                     if (cached != t.url) {
                         fprintf(stderr, "[cache.video] use proxy url=%s origin=%s\n",
                                 qToUtf8(cached).data(), qToUtf8(t.url).data());

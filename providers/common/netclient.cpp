@@ -4,6 +4,7 @@
 #include "debuglog.h"
 #include "ratelimit.h"
 #include "eventpoller.h"        // qlappcom curl multi 引擎
+#include "fingerprint.h"
 
 #include <qurl.h>
 
@@ -21,6 +22,16 @@
 
 namespace qxv {
 namespace {
+
+/* 所有远程请求默认 UA:provider 显式设置时不覆盖.
+ * 用 std::string 缓存:Qt3 QString 引用计数非原子,不能跨线程共享同一份. */
+const std::string& defaultNetUserAgent()
+{
+    static const std::string ua =
+        std::string(qToUtf8(Fingerprint::chromeWeb(
+            qFromUtf8("zh-CN,zh;q=0.9")).userAgent).data());
+    return ua;
+}
 
 const EventType34 kNetDoneType = toEventType34(QEvent::User + 130);
 const EventType34 kNetDeliverType = toEventType34(QEvent::User + 131);
@@ -124,6 +135,17 @@ void NetClient::dispatch(const NetRequest& req, int gen, const QString& key,
     for (int i = 0; i < req.headers.size(); ++i)
         hr.extraHeaders[std::string(qToUtf8(req.headers[i].first).data())] =
             std::string(qToUtf8(req.headers[i].second).data());
+    {
+        bool hasUa = false;
+        for (int i = 0; i < req.headers.size(); ++i) {
+            if (qToLower(req.headers[i].first) == qFromUtf8("user-agent")) {
+                hasUa = true;
+                break;
+            }
+        }
+        if (!hasUa)
+            hr.extraHeaders["User-Agent"] = defaultNetUserAgent();
+    }
     if (req.autoCookie && d->jar) {
         const QString c = d->jar->cookieForUrl(req.url);
         if (!c.isEmpty()) hr.extraHeaders["Cookie"] = std::string(qToUtf8(c).data());

@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "qlcompat34.h"
+#include "providers/common/fingerprint.h"
 
 #include <qfile.h>
 
@@ -20,6 +21,21 @@
 #include <unistd.h>
 
 namespace {
+
+/* 代理回源默认 UA: provider 未提供时也避免 libcurl/x.
+ * 用 std::string 缓存:Qt3 QString 引用计数非原子,不能跨线程共享同一份. */
+static QString proxyDefaultUa()
+{
+    static const std::string ua =
+        std::string(qToUtf8(qxv::Fingerprint::chromeWeb(
+            qFromUtf8("zh-CN,zh;q=0.9")).userAgent).data());
+    return QString::fromUtf8(ua.data(), (int)ua.size());
+}
+
+static QString proxyUaOr(const QString& ua)
+{
+    return ua.isEmpty() ? proxyDefaultUa() : ua;
+}
 
 static QString trimWs(const QString& s)
 {
@@ -1044,6 +1060,7 @@ QString VideoCache::proxyUrlFor(const QString& provider, const QString& videoId,
     pthread_mutex_lock(&m_mu);
     const QString key = makeKey(videoId, quality, audioOnly);
     const bool wantHls = isHlsUrl(originUrl);
+    const QString ua = proxyUaOr(userAgent);
     VideoCacheEntry* e = findEntryLocked(key);
     if (e && ((e->kind == qFromUtf8("hls")) != wantHls)) {
         /* 同一 key 从 progressive 变 HLS(或反之): 旧分块表/文件作废. */
@@ -1069,7 +1086,7 @@ QString VideoCache::proxyUrlFor(const QString& provider, const QString& videoId,
         ne.accessedAt = nowMs();
         ne.lastUrl = originUrl;
         ne.referer = referer;
-        ne.userAgent = userAgent;
+        ne.userAgent = ua;
         ne.proxy = proxy;
         ne.blockSize = 1024 * 1024;
         ne.lastValidated = nowMs();
@@ -1080,7 +1097,7 @@ QString VideoCache::proxyUrlFor(const QString& provider, const QString& videoId,
         e->lastUrl = originUrl;
         e->provider = provider;
         e->referer = referer;
-        e->userAgent = userAgent;
+        e->userAgent = ua;
         e->proxy = proxy;
         e->lastValidated = nowMs();
         if (e->prefix.isEmpty())
@@ -1625,9 +1642,9 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
         ctx.offset = 0;
         reqStart = 0;
     }
-    if (!e.userAgent.isEmpty()) {
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(e.userAgent).c_str());
-    }
+    const QString ua = proxyUaOr(e.userAgent);
+    if (!ua.isEmpty())
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(ua).c_str());
     if (!e.referer.isEmpty()) {
         hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Referer: ") + e.referer).c_str());
     }
@@ -1753,8 +1770,9 @@ bool VideoCache::fetchHlsToMemory(const VideoCacheEntry& e, const QString& url,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlMemCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
-    if (!e.userAgent.isEmpty())
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(e.userAgent).c_str());
+    const QString ua = proxyUaOr(e.userAgent);
+    if (!ua.isEmpty())
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(ua).c_str());
     struct curl_slist* hdrs = NULL;
     if (!e.referer.isEmpty())
         hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Referer: ") + e.referer).c_str());
@@ -2273,8 +2291,9 @@ void VideoCache::serveHlsResource(int fd, const HlsSub& sub, const VideoCacheEnt
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlSegCb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
     if (headOnly) curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
-    if (!entry.userAgent.isEmpty())
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(entry.userAgent).c_str());
+    const QString ua = proxyUaOr(entry.userAgent);
+    if (!ua.isEmpty())
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, qToStd(ua).c_str());
     struct curl_slist* hdrs = NULL;
     if (!entry.referer.isEmpty())
         hdrs = curl_slist_append(hdrs, qToStd(qFromUtf8("Referer: ") + entry.referer).c_str());
