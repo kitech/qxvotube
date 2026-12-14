@@ -249,8 +249,8 @@ bool CXEngineFfmpeg::finishOpen(AVFormatContext* fmt)
     else
         m_durMs = 0;
 
-    m_vq = new CxPacketQueue(256);
-    m_aq = new CxPacketQueue(512);
+    m_vq = new CxPacketQueue(512);   // 60fps ≈ 8.5s;120fps ≈ 4.3s
+    m_aq = new CxPacketQueue(1024);  // AAC/Opus ≈ 20s
     m_sq = new CxPacketQueue(128);
     m_dec = new CxDecoder();
     if (m_vIdx >= 0) {

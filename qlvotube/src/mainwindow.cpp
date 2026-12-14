@@ -399,6 +399,11 @@ static const int kTopMenuKeyCount = (int)(sizeof(kTopMenuKeys) / sizeof(kTopMenu
 
 static const char* const kLangCodes[3] = { "zh-CN", "zh-TW", "en-US" };
 
+/* 网络 VOD 缓冲门控(ms):低水位暂停,回滞到高水位再播. */
+static const long kBufLowMs = 1000;
+static const long kBufResumeMs = 4000;
+static const int kBufLowTicks = 2;
+
 // sticonShowStatusMessage 使用的托盘实例（MainWindow 创建/销毁时维护，不导出）
 static SystemTrayIcon* s_trayIcon = 0;
 
@@ -2351,6 +2356,23 @@ void MainWindow::playVideoAt(int index)
     m_lastPosWallMs = 0;
     m_stallSec = -1;
     m_stallRetried = false;
+    /* 网络 VOD 起播先等缓冲;本地/网络电视不门控. */
+    const long qDur = (index >= 0 && index < (int)m_videoQueue.size())
+                          ? (long)m_videoQueue[index].durationMs : 0;
+    m_bufWait.vod = m_videoMode
+        && !id.startsWith(qFromUtf8("local:"))
+        && !id.startsWith(qFromUtf8("livetv:"))
+        && !(qDur > 0 && qDur < 6000);   /* 短片段不等待 */
+    m_bufWait.gateArm = m_bufWait.vod;
+    m_bufWait.buffering = false;
+    m_bufWait.lowTicks = 0;
+    m_bufWait.posMs = 0;
+    m_bufWait.frontMs = 0;
+    m_bufWait.waitStartMs = 0;
+    if (m_bufWait.msgShown) {
+        m_bufWait.msgShown = false;
+        SharedStatusBar::instance()->clearMessage();
+    }
     /* 播放条作者入口: local/livetv 无 uid → 清空 */
     {
         QString uid;
@@ -3140,7 +3162,6 @@ void MainWindow::onPlayerStarted()
     m_errSkipRun = 0;         /* 起播成功:清零连续失败配额 */
     m_skipGuardId = QString();
     m_resolveRetryId = QString();
-    m_lastPosMs = -1;
     m_lastPosWallMs = wallMs();
     m_stallSec = -1;
     if (playerBar) playerBar->setPlaying(true);
@@ -3151,8 +3172,24 @@ void MainWindow::onPlayerStarted()
     if (m_pendingSeekMs >= 0) {
         const int target = m_pendingSeekMs;
         m_pendingSeekMs = -1;
+        m_lastPosMs = target;
+        m_bufWait.posMs = target;
+        m_bufWait.frontMs = 0;
         if (m_player != 0) {
             m_player->seek(target);   /* 重播 started 后跳到拖动位置 */
+        }
+    }
+    /* 新起播/自动重连:先暂停等缓冲,避免响 1-2 秒又停. */
+    if (m_bufWait.gateArm) {
+        m_bufWait.gateArm = false;
+        m_bufWait.buffering = true;
+        m_bufWait.lowTicks = 0;
+        m_bufWait.waitStartMs = wallMs();
+        if (m_player != 0) m_player->pause();
+        if (playerBar) playerBar->setPlaying(false);
+        if (!m_bufWait.msgShown) {
+            m_bufWait.msgShown = true;
+            SharedStatusBar::instance()->showMessage(qFromUtf8("缓冲中…"));
         }
     }
 }
@@ -3166,6 +3203,13 @@ void MainWindow::onPlayerStopped()
 {
     m_stallSec = -1;
     m_lastPosMs = -1;
+    m_bufWait.posMs = -1;
+    m_bufWait.buffering = false;
+    m_bufWait.lowTicks = 0;
+    if (m_bufWait.msgShown) {
+        m_bufWait.msgShown = false;
+        SharedStatusBar::instance()->clearMessage();
+    }
     if (playerBar) playerBar->setPlaying(false);
     if (m_bufTimer != 0) ((QTimer*)m_bufTimer)->stop();
     if (playerBar) playerBar->setBufferedMs(0);
@@ -3936,9 +3980,90 @@ void MainWindow::onMemLog()
 
 void MainWindow::onRefreshBuffered()
 {
-    /* 播放停滞看门狗:仍在播放但位置长时间不动 → 状态栏显示已停滞秒数 */
+    CxBufferInfo info;
+    if (m_player != 0)
+        info = m_player->bufferInfo();
+    if (info.bufferedMs > 0 && info.bufferedMs != m_bufWait.frontMs) {
+        m_bufWait.frontMs = info.bufferedMs;
+        m_bufWait.frontWallMs = wallMs();
+    }
+
+    /* 网络 VOD:前方余量低水位暂停,高水位恢复,避免 1-2s 反复起停. */
+    const long pos = (m_bufWait.posMs >= 0) ? m_bufWait.posMs
+                                            : (m_lastPosMs >= 0 ? m_lastPosMs : 0);
+    const long ahead = (info.bufferedMs > 0) ? (info.bufferedMs - pos) : -1;
+    const bool nearEnd = (m_durMs > 0 && pos > 0 && pos > m_durMs - 5000);
+    if (m_bufWait.vod && m_videoMode && ahead >= 0
+        && !m_playFinished && !nearEnd) {
+        if (!m_bufWait.buffering && ahead < kBufLowMs) {
+            if (++m_bufWait.lowTicks >= kBufLowTicks) {
+                m_bufWait.lowTicks = 0;
+                m_bufWait.buffering = true;
+                m_bufWait.waitStartMs = wallMs();
+                m_stallRetried = false;
+                if (m_player != 0) m_player->pause();
+                if (playerBar) playerBar->setPlaying(false);
+                if (!m_bufWait.msgShown) {
+                    m_bufWait.msgShown = true;
+                    SharedStatusBar::instance()->showMessage(
+                        qFromUtf8("缓冲中…"));
+                }
+            }
+        } else if (!m_bufWait.buffering) {
+            m_bufWait.lowTicks = 0;
+        }
+        if (m_bufWait.buffering && ahead >= kBufResumeMs) {
+            m_bufWait.buffering = false;
+            m_bufWait.lowTicks = 0;
+            m_bufWait.waitStartMs = 0;
+            if (m_player != 0) m_player->play();
+            if (playerBar) playerBar->setPlaying(true);
+            if (m_bufWait.msgShown) {
+                m_bufWait.msgShown = false;
+                SharedStatusBar::instance()->clearMessage();
+            }
+        } else if (m_bufWait.buffering && ahead < 0
+                   && m_bufWait.waitStartMs > 0
+                   && wallMs() - m_bufWait.waitStartMs > 12000) {
+            /* 缓冲前沿时间戳不可用:等待 12s 后放行,避免永久黑屏 */
+            m_bufWait.buffering = false;
+            m_bufWait.lowTicks = 0;
+            m_bufWait.waitStartMs = 0;
+            if (m_player != 0) m_player->play();
+            if (playerBar) playerBar->setPlaying(true);
+            if (m_bufWait.msgShown) {
+                m_bufWait.msgShown = false;
+                SharedStatusBar::instance()->clearMessage();
+            }
+        } else if (m_bufWait.buffering && ahead > 0
+                   && m_bufWait.waitStartMs > 0
+                   && wallMs() - m_bufWait.waitStartMs > 20000) {
+            /* 网络始终到不了高水位:放行并如实提示,避免永久停住 */
+            m_bufWait.buffering = false;
+            m_bufWait.lowTicks = 0;
+            m_bufWait.waitStartMs = 0;
+            if (m_player != 0) m_player->play();
+            if (playerBar) playerBar->setPlaying(true);
+            if (m_bufWait.msgShown) {
+                m_bufWait.msgShown = false;
+                SharedStatusBar::instance()->clearMessage();
+            }
+            SharedStatusBar::instance()->showMessageTyped(
+                qFromUtf8("网络较慢，已继续播放"), StatusInfo, 4000);
+        }
+    } else if (m_bufWait.buffering) {
+        m_bufWait.buffering = false;
+        m_bufWait.lowTicks = 0;
+        m_bufWait.waitStartMs = 0;
+        if (m_bufWait.msgShown) {
+            m_bufWait.msgShown = false;
+            SharedStatusBar::instance()->clearMessage();
+        }
+    }
+
+    /* 播放停滞看门狗:缓冲期间不算停滞;网络还在进数据时不 seek. */
     if (m_player != 0 && m_player->state() == CxPlaying && !m_playFinished
-        && m_lastPosWallMs > 0) {
+        && !m_bufWait.buffering && m_lastPosWallMs > 0) {
         const long long idle = wallMs() - m_lastPosWallMs;
         if (idle >= 1500) {                     /* 1.5s 起提示,避免误报 */
             const int sec = (int)(idle / 1000);
@@ -3948,17 +4073,35 @@ void MainWindow::onRefreshBuffered()
                     _("player.stalled_secs").arg(sec), 1200);
             }
         }
-        /* 8s:自动 seek 回当前位置一次(清队列/重建时钟,通常可解 A/V 互等) */
+        /* 网络 VOD 看缓冲前沿;其它来源保持原 seek 逻辑. */
+        const bool netAdvancing = !(m_bufWait.vod && m_videoMode)
+            || (m_bufWait.frontWallMs > 0
+                && wallMs() - m_bufWait.frontWallMs < 3000);
+        /* 8s:网络仍在读 → 解码/时钟停滞才 seek;网络饿死 → 暂停等缓冲. */
         if (idle >= 8000 && !m_stallRetried) {
             m_stallRetried = true;
-            const long pos = (m_lastPosMs >= 0) ? m_lastPosMs
-                                                : m_player->position();
-            m_player->seek(pos);
-            SharedStatusBar::instance()->showMessage(
-                _("player.stalled_retry"), 2500);
+            const long p = (m_lastPosMs >= 0) ? m_lastPosMs
+                                              : m_player->position();
+            if (netAdvancing) {
+                m_player->seek(p);
+                SharedStatusBar::instance()->showMessage(
+                    _("player.stalled_retry"), 2500);
+            } else {
+                m_bufWait.buffering = true;
+                m_bufWait.lowTicks = 0;
+                m_bufWait.waitStartMs = wallMs();
+                m_player->pause();
+                if (playerBar) playerBar->setPlaying(false);
+                if (!m_bufWait.msgShown) {
+                    m_bufWait.msgShown = true;
+                    SharedStatusBar::instance()->showMessage(
+                        qFromUtf8("缓冲中…"));
+                }
+            }
         }
         /* 20s:不再无限累计,暂停并给出可操作提示 */
         if (idle >= 20000 && m_stallRetried
+            && !m_bufWait.buffering
             && m_player->state() == CxPlaying) {
             m_player->pause();
             if (playerBar) playerBar->setPlaying(false);
@@ -3969,9 +4112,6 @@ void MainWindow::onRefreshBuffered()
     }
     if (playerBar == 0)
         return;
-    CxBufferInfo info;
-    if (m_player != 0)
-        info = m_player->bufferInfo();
     playerBar->setBufferInfo(info.bufferedMs, info.bufferedBytes,
                              info.maxBytes, info.bytesPerSec);
 }
@@ -4196,6 +4336,7 @@ void MainWindow::replayCurrent()
 void MainWindow::onPlayerPosition(long ms)
 {
     if (ms != m_lastPosMs) {       /* 有推进:刷新时间戳并清停滞态 */
+        m_bufWait.posMs = ms;
         m_lastPosMs = ms;
         m_lastPosWallMs = wallMs();
         m_stallSec = -1;
@@ -4651,6 +4792,9 @@ void MainWindow::onSeekRequested(int ms)
         replayCurrent();
         return;
     }
+    m_bufWait.posMs = ms;
+    m_bufWait.frontMs = 0;
+    m_bufWait.lowTicks = 0;
     /* cmdmpv 进程型 M1 暂不支持外控(M2 接 IPC);libmpv 内核可精细 seek */
     if (m_player != 0 && m_player->engine() != 0) {
         m_player->seek(ms);
@@ -5232,6 +5376,13 @@ void MainWindow::applyPendingSeek()
     const long target = m_seekPendingTarget;
     m_seekPendingTarget = -1;
     m_seekLastIssueMs = wallMs();
+    m_bufWait.posMs = target;
+    m_bufWait.frontMs = 0;
+    m_bufWait.lowTicks = 0;
+    if (m_bufWait.msgShown) {
+        m_bufWait.msgShown = false;
+        SharedStatusBar::instance()->clearMessage();
+    }
     if (m_player != 0 && m_player->engine() != 0)
         m_player->seek(target);
 }

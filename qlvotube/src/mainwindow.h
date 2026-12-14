@@ -33,6 +33,20 @@ class CXVideoEqDialog;
 class CommentDialog;
 class SubtitleDialog;
 class QSplitter;
+
+/* 网络 VOD 缓冲门控状态:避免 1-2s 反复起停 */
+struct BufferWaitState {
+    bool vod = false;           /* 当前是网络 VOD */
+    bool buffering = false;     /* 正在等缓冲(已暂停) */
+    bool gateArm = false;       /* 新起播/seek 后先等缓冲 */
+    bool msgShown = false;      /* 状态栏"缓冲中"已显示 */
+    int lowTicks = 0;           /* 低水位连续 tick */
+    long posMs = -1;            /* 门控用当前位置(不随恢复清零) */
+    long frontMs = 0;           /* demux 前沿(绝对 ms) */
+    long long frontWallMs = 0;  /* 前沿变化墙钟 */
+    long long waitStartMs = 0;  /* 进入缓冲等待的墙钟 */
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -222,6 +236,7 @@ private:
     bool m_netAutoPending = false;   /* 已排队一次自动重连 */
     QString m_lastActivatedId;       /* 最近一次卡片点击 id(防双击重播) */
     long long m_lastActivatedMs = 0;
+    BufferWaitState m_bufWait;       /* 网络 VOD 缓冲门控 */
     /* 当前播放来源:决定 advanceNext 走哪条队列(修复 argv 被恢复队列抢占) */
     enum PlaySource { SrcNone, SrcVideoQueue, SrcArgv, SrcPlaylist };
     PlaySource m_playSource = SrcNone;
