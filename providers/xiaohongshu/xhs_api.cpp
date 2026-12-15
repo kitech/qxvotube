@@ -150,7 +150,8 @@ std::string searchId() {
     const uint64_t ms = (uint64_t)
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-    uint64_t v = (ms << 64) + (uint64_t)(rand() % 2147483646);
+    /* 原 (ms << 64) 移位超过位宽是未定义行为; 时间戳低 32 位放高位. */
+    uint64_t v = (ms << 32) + (uint64_t)(rand() % 2147483646);
     if (!v) return "0";
     std::string out;
     while (v) {

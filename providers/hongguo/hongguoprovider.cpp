@@ -245,7 +245,7 @@ void HongguoProvider::detail(const QString& id, DetailCb cb) {
             if (!vids.isEmpty())
                 hgapp::videoModels(vids, [](const Result& r,
                                             const QMap<QString, QList36<hgapp::Track>>& m) {
-                    DBG_P(kMod, Debug, "prefetch -> %d/%d (%s)", m.size(),
+                    DBG_P(kMod, Debug, "prefetch -> %d/%s (%s)", m.size(),
                           qToUtf8(QString::number(1)).data(), qToUtf8(r.message).data());
                 });
         }

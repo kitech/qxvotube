@@ -1,3 +1,8 @@
+/* 32 位平台: 视频缓存文件可超 2GB, stdio 需 64 位偏移(必须在系统头之前). */
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
 #include "videocache.h"
 
 #include "config.h"
@@ -103,6 +108,25 @@ static std::string qToStd(const QString& s)
 
 static qint64 qMin64(qint64 a, qint64 b) { return a < b ? a : b; }
 
+/* 64 位文件偏移: 32 位 long 装不下 >2GB 的缓存文件。 */
+static int cxFseek(FILE* fp, qint64 off, int whence)
+{
+#ifdef _WIN32
+    return ::_fseeki64(fp, off, whence);
+#else
+    return ::fseeko(fp, (off_t)off, whence);
+#endif
+}
+
+static qint64 cxFtell(FILE* fp)
+{
+#ifdef _WIN32
+    return (qint64)::_ftelli64(fp);
+#else
+    return (qint64)::ftello(fp);
+#endif
+}
+
 static bool mkdirP(const QString& path)
 {
     const std::string p = qToStd(path);
@@ -134,15 +158,15 @@ static QByteArray readFileAll(const QString& path)
 {
     FILE* fp = ::fopen(qToStd(path).c_str(), "rb");
     if (!fp) return QByteArray();
-    ::fseek(fp, 0, SEEK_END);
-    long sz = ::ftell(fp);
+    cxFseek(fp, 0, SEEK_END);
+    const qint64 sz = cxFtell(fp);
     if (sz <= 0) { ::fclose(fp); return QByteArray(); }
-    ::fseek(fp, 0, SEEK_SET);
+    cxFseek(fp, 0, SEEK_SET);
     QByteArray d;
     d.resize((uint)sz);
     size_t rn = ::fread(d.data(), 1, (size_t)sz, fp);
     ::fclose(fp);
-    if ((long)rn != sz) return QByteArray();
+    if ((qint64)rn != sz) return QByteArray();
     return d;
 }
 
@@ -1541,7 +1565,7 @@ static size_t curlWriteBodyCb(char* ptr, size_t size, size_t nmemb, void* userda
         if (!s->cacheFp) s->cacheWriteOk = false;
     }
     if (s->cacheFp) {
-        if (::fseek(s->cacheFp, (long)cacheAt, SEEK_SET) != 0) {
+        if (cxFseek(s->cacheFp, cacheAt, SEEK_SET) != 0) {
             fprintf(stderr, "[cache.video] cache seek failed\n");
             ::fclose(s->cacheFp);
             s->cacheFp = NULL;
@@ -1644,7 +1668,7 @@ bool VideoCache::proxyOneRequest(int fd, const QString& token, const QString& ra
                 resp += qFromUtf8("Connection: close\r\n\r\n");
                 if (!sendStr(fd, resp)) { ::fclose(fp); return false; }
                 if (!headOnly) {
-                    ::fseek(fp, (long)reqStart, SEEK_SET);
+                    cxFseek(fp, reqStart, SEEK_SET);
                     char buf[65536];
                     qint64 left = len;
                     while (left > 0) {
@@ -2494,9 +2518,9 @@ bool VideoCache::serveHlsCachedFile(int fd, const QString& finalPath,
     if (!hit) return false;
     FILE* rfp = ::fopen(qToStd(finalPath).c_str(), "rb");
     if (!rfp) return false;
-    ::fseek(rfp, 0, SEEK_END);
-    long sz = ::ftell(rfp);
-    ::fseek(rfp, 0, SEEK_SET);
+    cxFseek(rfp, 0, SEEK_END);
+    qint64 sz = cxFtell(rfp);
+    cxFseek(rfp, 0, SEEK_SET);
     if (sz < 0) sz = 0;
     pthread_mutex_lock(&m_mu);
     ++m_hits;
