@@ -1601,6 +1601,15 @@ static QString siteHomeUrl(const QString& provider)
     return QString();
 }
 
+/* 只读元数据站点(无播放实现): 点卡片看详情, 不进播放器/队列.
+ * 按 id 判断而非 provider 虚函数: 不改 VideoProvider 的 vtable 布局(ABI 稳定). */
+static bool cxMetadataOnlySite(const QString& providerId)
+{
+    return providerId == qFromUtf8("imdb")
+        || providerId == qFromUtf8("rottentomatoes")
+        || providerId == qFromUtf8("douban");
+}
+
 void MainWindow::setupVideoProviders()
 {
     dbg::loadFromEnv();   /* QXVOTUBE_DEBUG="模块:级别" 生效 */
@@ -2250,7 +2259,7 @@ void MainWindow::onVideoActivated(const QString& id)
     const bool isLocal = id.startsWith(qFromUtf8("local:"));
     if (!m_curProv && m_netTvRegion.isEmpty() && !isLocal && !m_favMode) return;   /* 网络电视/本地视频/收藏为内置旁路,无需当前 provider */
     /* 只读元数据站点(IMDb/烂番茄/豆瓣):点卡片看详情,不进播放器/队列. */
-    if (m_curProv != 0 && !m_curProv->supportsPlayback() && !isLocal) {
+    if (m_curProv != 0 && cxMetadataOnlySite(m_curProv->id()) && !isLocal) {
         showMediaDetail(id);
         return;
     }

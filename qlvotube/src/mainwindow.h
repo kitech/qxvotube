@@ -114,7 +114,7 @@ private slots:
     void openComments(const QString& id);
     void requestComments(const QString& cursor);
     void onCommentLoadMore();
-    /* 只读元数据站点(supportsPlayback=false):点卡片看详情, 不播放 */
+    /* 只读元数据站点(无播放实现):点卡片看详情, 不播放 */
     void showMediaDetail(const QString& id);
     /* 字幕(YouTube via yt-dlp;播放时自动拉,底部一行 + 点击打开列表) */
     void requestSubtitles(const QString& id);
