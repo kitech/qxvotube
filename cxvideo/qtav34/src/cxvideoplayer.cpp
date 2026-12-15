@@ -265,6 +265,14 @@ void CXVideoPlayer::wireEngine()
 {
     if (m_engine == 0)
         return;
+    /* 先更新自身 m_state, 再向外转发 started/paused: 否则应用槽在 started()
+     * 里同步调 pause() 时, paused() 先把 state 置 CxPaused, 随后原 started()
+     * 的 engineStarted() 又把它覆盖回 CxPlaying → "引擎已暂停但状态 Playing",
+     * 缓冲看门狗会据此无限触发. */
+    connect(m_engine, SIGNAL(started()), this, SLOT(engineStarted()));
+    connect(m_engine, SIGNAL(paused()), this, SLOT(enginePaused()));
+    connect(m_engine, SIGNAL(stopped()), this, SLOT(engineStopped()));
+    connect(m_engine, SIGNAL(finished()), this, SLOT(engineFinished()));
     connect(m_engine, SIGNAL(started()), this, SIGNAL(started()));
     connect(m_engine, SIGNAL(paused()), this, SIGNAL(paused()));
     connect(m_engine, SIGNAL(stopped()), this, SIGNAL(stopped()));
@@ -274,10 +282,6 @@ void CXVideoPlayer::wireEngine()
     connect(m_engine, SIGNAL(seekFinished(long)), this, SIGNAL(seekFinished(long)));
     connect(m_engine, SIGNAL(videoInfoChanged()), this, SIGNAL(videoInfoChanged()));   // M7
     connect(m_engine, SIGNAL(subtitleChanged(const QString&)), this, SIGNAL(subtitleChanged(const QString&)));
-    connect(m_engine, SIGNAL(started()), this, SLOT(engineStarted()));
-    connect(m_engine, SIGNAL(paused()), this, SLOT(enginePaused()));
-    connect(m_engine, SIGNAL(stopped()), this, SLOT(engineStopped()));
-    connect(m_engine, SIGNAL(finished()), this, SLOT(engineFinished()));
     connect(m_engine, SIGNAL(positionChanged(long)), this, SLOT(enginePositionChanged(long)));
     connect(m_engine, SIGNAL(durationChanged(long)), this, SLOT(engineDurationChanged(long)));
     connect(m_engine, SIGNAL(seekFinished(long)), this, SLOT(engineSeekFinished(long)));

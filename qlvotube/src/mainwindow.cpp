@@ -1553,6 +1553,15 @@ void MainWindow::tryPlayTrack(const Track& t)
         return;
     }
     m_subIdx = -1; // M5-A3:换源字幕序号归位
+    /* 新会话: 清掉旧会话位置/前沿. 否则切换视频时旧视频的 positionChanged
+     * 可能已被写进 posMs, 新会话 ahead=buffered-旧pos 恒负 → gateArm 暂停后
+     * 门控永远不恢复, 新视频起不来. 紧跟其后的 openAsync→resetOpenState
+     * 会丢弃队列里残留的旧引擎 UI 事件, 不会再被覆盖. */
+    m_bufWait.posMs = -1;
+    m_bufWait.frontMs = 0;
+    m_bufWait.frontWallMs = 0;
+    m_bufWait.lowTicks = 0;
+    m_lastPosMs = -1;
     if (m_player) m_player->setVideoTrack(m_audioOnly ? -1 : 0);
     m_player->openAsync(t.url);   /* 异步加载:慢网不阻塞 GUI;完成经 started/noticedError 回报 */
     m_curUrl = t.url;
@@ -4010,9 +4019,10 @@ void MainWindow::onRefreshBuffered()
                                             : (m_lastPosMs >= 0 ? m_lastPosMs : 0);
     const long ahead = (info.bufferedMs > 0) ? (info.bufferedMs - pos) : -1;
     const bool nearEnd = (m_durMs > 0 && pos > 0 && pos > m_durMs - 5000);
-    if (m_bufWait.vod && m_videoMode && ahead >= 0
-        && !m_playFinished && !nearEnd) {
-        if (!m_bufWait.buffering && ahead < kBufLowMs) {
+    const bool gateOn = m_bufWait.vod && m_videoMode
+                        && !m_playFinished && !nearEnd;
+    if (gateOn) {
+        if (!m_bufWait.buffering && ahead >= 0 && ahead < kBufLowMs) {
             if (++m_bufWait.lowTicks >= kBufLowTicks) {
                 m_bufWait.lowTicks = 0;
                 m_bufWait.buffering = true;
@@ -4039,10 +4049,10 @@ void MainWindow::onRefreshBuffered()
                 m_bufWait.msgShown = false;
                 SharedStatusBar::instance()->clearMessage();
             }
-        } else if (m_bufWait.buffering && ahead < 0
+        } else if (m_bufWait.buffering && ahead <= 0
                    && m_bufWait.waitStartMs > 0
                    && wallMs() - m_bufWait.waitStartMs > 12000) {
-            /* 缓冲前沿时间戳不可用:等待 12s 后放行,避免永久黑屏 */
+            /* 缓冲前沿不可用/未前进(ahead<=0):等待 12s 后放行,避免永久黑屏 */
             m_bufWait.buffering = false;
             m_bufWait.lowTicks = 0;
             m_bufWait.waitStartMs = 0;
