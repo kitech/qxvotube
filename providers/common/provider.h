@@ -170,6 +170,10 @@ public:
         Q_UNUSED(uid);
         cb(Result::fail(Err::Unsupported, "userInfo not implemented"), UserInfo());
     }
+
+    // 仅元数据站点(搜索/详情/评论,无播放):UI 点卡片走详情而非起播。
+    // 追加在虚表末尾以保持 ABI 兼容。
+    virtual bool supportsPlayback() const { return true; }
 };
 
 // 注册表:平台 id → provider 实例(main/UI 层据此枚举源)

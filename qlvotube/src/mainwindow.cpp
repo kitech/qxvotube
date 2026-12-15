@@ -26,6 +26,7 @@
 #include "userinfopanel.h"
 #include "videopane.h"
 #include "eqdialog.h"
+#include "mediadetaildialog.h"
 #include "LimeLoadingBar.h"
 #include "LimeLoadingManager.h"
 #include "providers/common/provider.h"
@@ -412,6 +413,20 @@ public:
     CacheOriginStaleEvent(const QString& k)
         : CustomEventBase(CacheOriginStaleEventType), key(k) {}
     QString key;
+};
+
+/* 元数据站点详情结果(provider 回调线程 → 主线程弹窗)。 */
+const EventType34 MediaDetailEventType = toEventType34(QEvent::User + 141);
+
+class MediaDetailEvent : public CustomEventBase {
+public:
+    MediaDetailEvent(const qxv::Result& r, const qxv::VideoItem& it,
+                     const QString& i, const QString& s)
+        : CustomEventBase(MediaDetailEventType), result(r), item(it), id(i), site(s) {}
+    qxv::Result result;
+    qxv::VideoItem item;
+    QString id;
+    QString site;
 };
 
 // sticonShowStatusMessage 使用的托盘实例（MainWindow 创建/销毁时维护，不导出）
@@ -1635,6 +1650,7 @@ void MainWindow::setupVideoProviders()
     }
     applyBilibiliCredentials(Config::value(qFromUtf8("bilibili.cookie")));
     applyRetvCredentials();
+    applyOmdbCredentials();
     if (getenv("QLVOTUBE_DEBUG") != 0)
 #if QT_VERSION >= 0x060000
         qDebug() << "providers:" << int(m_providers.size()) << "sources"
@@ -1665,6 +1681,22 @@ void MainWindow::applyRetvCredentials()
         if (m_providers[i] && m_providers[i]->id() == qFromUtf8("retv")) {
             QVariantMap c;
             c.insert(qFromUtf8("password"), pw);
+            m_providers[i]->setCredentials(c);
+            break;
+        }
+    }
+}
+
+/* OMDb key(可选): env OMDB_API_KEY > config omdb.api_key.
+ * IMDb 网页受 AWS WAF 限制, 配 key 后详情改走 OMDb。 */
+void MainWindow::applyOmdbCredentials()
+{
+    QString key = qenv("OMDB_API_KEY");
+    if (key.isEmpty()) key = Config::value(qFromUtf8("omdb.api_key"));
+    for (int i = 0; i < m_providers.size(); ++i) {
+        if (m_providers[i] && m_providers[i]->id() == qFromUtf8("imdb")) {
+            QVariantMap c;
+            c.insert(qFromUtf8("omdbApiKey"), key);
             m_providers[i]->setCredentials(c);
             break;
         }
@@ -2200,6 +2232,11 @@ void MainWindow::onVideoActivated(const QString& id)
     }
     const bool isLocal = id.startsWith(qFromUtf8("local:"));
     if (!m_curProv && m_netTvRegion.isEmpty() && !isLocal && !m_favMode) return;   /* 网络电视/本地视频/收藏为内置旁路,无需当前 provider */
+    /* 只读元数据站点(IMDb/烂番茄/豆瓣):点卡片看详情,不进播放器/队列. */
+    if (m_curProv != 0 && !m_curProv->supportsPlayback() && !isLocal) {
+        showMediaDetail(id);
+        return;
+    }
     /* 已在当前播放队列中:复用队列,避免重建后列表跳回顶部/重复 */
     if (m_videoMode) {
         for (int i = 0; i < (int)m_videoIds.size(); ++i)
@@ -3477,14 +3514,25 @@ void MainWindow::onVideoContextMenu(const QString& id, const QPoint& globalPos)
     }
 }
 
-/* 打开评论窗口:目前 B站可拉,其余源显式提示不支持(不静默) */
+/* 元数据站点(不支持播放)的详情:异步 detail → MediaDetailEvent → 主线程弹窗. */
+void MainWindow::showMediaDetail(const QString& id)
+{
+    if (m_curProv == 0) return;
+    qxv::VideoProvider* p = m_curProv;
+    const QString site = p->id();
+    SharedStatusBar::instance()->showMessage(qFromUtf8("加载详情…"), 2000);
+    p->detail(id, [this, id, site](const qxv::Result& r,
+                                  const qxv::VideoItem& item,
+                                  const QList36<qxv::VideoItem>& eps) {
+        Q_UNUSED(eps);
+        QApplication::postEvent(this, new MediaDetailEvent(r, item, id, site));
+    });
+}
+
+/* 打开评论窗口:所有 provider 都可尝试, 不支持的由 comments() 返回 Unsupported
+ * (CommentDialog 里显式显示原因, 不静默). */
 void MainWindow::openComments(const QString& id) {
     if (m_curProv == 0) return;
-    if (m_curProv->id() != qFromUtf8("bilibili")) {
-        SharedStatusBar::instance()->showMessage(
-            qFromUtf8("该源暂不支持评论拉取"), 3000);
-        return;
-    }
     if (m_commentDlg == 0) {
         m_commentDlg = new CommentDialog(this);
         QObject::connect(m_commentDlg, SIGNAL(loadMoreRequested()),
@@ -4995,6 +5043,25 @@ void MainWindow::customEvent(CustomEventBase* event)
     if (event->type() == CacheOriginStaleEventType) {
         CacheOriginStaleEvent* e = static_cast<CacheOriginStaleEvent*>(event);
         onCacheOriginStale(e->key);
+        return;
+    }
+    if (event->type() == MediaDetailEventType) {
+        MediaDetailEvent* e = static_cast<MediaDetailEvent*>(event);
+        /* 等详情期间切了站点: 旧结果丢弃. */
+        if (m_curProv == 0 || m_curProv->id() != e->site) return;
+        if (e->result.code != qxv::Err::Ok) {
+            const QString head =
+                _(qToUtf8(qxv::i18nKeyFor(e->result.code)).data());
+            QString text = head;
+            if (!e->result.message.isEmpty())
+                text += qFromUtf8(" · ") + e->result.message;
+            SharedStatusBar::instance()->showMessageTyped(text, StatusError, 6000);
+            return;
+        }
+        MediaDetailDialog dlg(e->item, this);
+        dlg.exec();
+        if (dlg.commentsRequested())
+            openComments(e->id);
         return;
     }
     if (event->type() == LocalVideoScanEventType) {

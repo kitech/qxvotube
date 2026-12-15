@@ -67,6 +67,9 @@ SOURCES += \
     $$QXV_PROVIDERS_DIR/netflix/netflix_data.cpp \
     $$QXV_PROVIDERS_DIR/retv/retvprovider.cpp \
     $$QXV_PROVIDERS_DIR/maccms/maccmsprovider.cpp \
+    $$QXV_PROVIDERS_DIR/imdb/imdbprovider.cpp \
+    $$QXV_PROVIDERS_DIR/rottentomatoes/rottentomatoesprovider.cpp \
+    $$QXV_PROVIDERS_DIR/douban/doubanprovider.cpp \
     $$QXV_PROVIDERS_DIR/factory.cpp
 
 # 三档全编(2026-11-17 完成 Qt3/Qt4 兼容移植)

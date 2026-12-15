@@ -114,6 +114,8 @@ private slots:
     void openComments(const QString& id);
     void requestComments(const QString& cursor);
     void onCommentLoadMore();
+    /* 只读元数据站点(supportsPlayback=false):点卡片看详情, 不播放 */
+    void showMediaDetail(const QString& id);
     /* 字幕(YouTube via yt-dlp;播放时自动拉,底部一行 + 点击打开列表) */
     void requestSubtitles(const QString& id);
     void openSubtitleList();
@@ -199,6 +201,7 @@ private:
     void stopForPlaybackError();        /* 停住:网络/登录/风控/会员/地区等 */
     void applyBilibiliCredentials(const QString& cookie);
     void applyRetvCredentials();
+    void applyOmdbCredentials();
     void verifyBilibiliAuth();
     enum { kErrSkipStopAt = 3 };        /* 连续最多自动跳 3 次 */
     void saveQueueSnapshot();

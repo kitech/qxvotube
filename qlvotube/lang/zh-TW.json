@@ -192,6 +192,9 @@
     "netflix": "Netflix",
     "youtube": "YouTube",
     "retv": "retv美劇",
+    "imdb": "IMDb",
+    "rottentomatoes": "爛番茄",
+    "douban": "豆瓣",
     "retv_todo": "retv美劇：暫未實現"
   }
 ,

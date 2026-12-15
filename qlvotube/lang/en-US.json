@@ -192,6 +192,9 @@
     "netflix": "Netflix",
     "youtube": "YouTube",
     "retv": "retv MeiJu",
+    "imdb": "IMDb",
+    "rottentomatoes": "Rotten Tomatoes",
+    "douban": "Douban",
     "retv_todo": "retv MeiJu: not implemented yet"
   }
 ,
