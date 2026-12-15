@@ -930,18 +930,33 @@ void YoutubeProvider::subtitles(const QString& id, SubtitlesCb cb)
 }
 
 // ── 作者页: 频道 browse ─────────────────────────────────────────
+void YoutubeProvider::fetchChannel(const QString& uid,
+    std::function<void(const Result&, const QByteArray&)> cb)
+{
+    if (m_channelCache.contains(uid)) {   // 一次作者页只发一次 browse
+        cb(Result::ok(), m_channelCache[uid]);
+        return;
+    }
+    innertube("browse", webBrowseBody(qToUtf8(uid).data(), QString()),
+              kWebClient.ua,
+      [this, uid, cb](const NetResponse& r) {
+        if (!r.ok()) {
+            cb(Result::fail(Err::Network, r.error.isEmpty()
+                   ? qFromUtf8("http %1").arg(r.status) : r.error), QByteArray());
+            return;
+        }
+        if (m_channelCache.size() >= 16) m_channelCache.clear();  // 防长跑泄漏
+        m_channelCache.insert(uid, r.body);
+        cb(Result::ok(), r.body);
+      }, QString(), true);
+}
+
 void YoutubeProvider::userVideos(const QString& uid, int page, SearchCb cb)
 {
     if (page > 1) { cb(Result::ok(), {}, false); return; }  // 首页 browse 无稳定翻页
-    innertube("browse", webBrowseBody(qToUtf8(uid).data(), QString()),
-              kWebClient.ua,
-      [cb](const NetResponse& r) {
-        if (!r.ok()) {
-            cb(Result::fail(Err::Network, r.error.isEmpty()
-                   ? qFromUtf8("http %1").arg(r.status) : r.error), {}, false);
-            return;
-        }
-        JRoot root(r.body);
+    fetchChannel(uid, [cb](const Result& r, const QByteArray& body) {
+        if (r.code != Err::Ok) { cb(r, {}, false); return; }
+        JRoot root(body);
         if (!root.ok()) { cb(Result::fail(Err::Parse, "not json"), {}, false); return; }
         const QList36<VideoItem> items = youtube::parse::browseItems(root.p);
         if (items.isEmpty()) {
@@ -950,21 +965,19 @@ void YoutubeProvider::userVideos(const QString& uid, int page, SearchCb cb)
             return;
         }
         cb(Result::ok(), items, false);
-      }, QString(), true);
+    });
 }
 
 void YoutubeProvider::userInfo(const QString& uid, UserInfoCb cb)
 {
-    innertube("browse", webBrowseBody(qToUtf8(uid).data(), QString()),
-              kWebClient.ua,
-      [cb, uid](const NetResponse& r) {
-        if (!r.ok()) { cb(Result::fail(Err::Network, r.error), UserInfo()); return; }
-        JRoot root(r.body);
+    fetchChannel(uid, [cb, uid](const Result& r, const QByteArray& body) {
+        if (r.code != Err::Ok) { cb(r, UserInfo()); return; }
+        JRoot root(body);
         if (!root.ok()) { cb(Result::fail(Err::Parse, "not json"), UserInfo()); return; }
         UserInfo ui;
         ui.uid = uid;
         youtube::parse::channelHeader(root.p, &ui);
         cb(Result::ok(), ui);
-      }, QString(), true);
+    });
 }
 } // namespace qxv

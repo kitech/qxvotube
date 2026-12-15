@@ -43,10 +43,16 @@ public:
 private:
     void webGetHtml(const QString& path,
                     std::function<void(const Result&, const QByteArray&)> cb);
+    // 作者页 browse(uid 级缓存:userInfo/userVideos 只发一次请求)
+    void fetchChannel(const QString& uid,
+                      std::function<void(const Result&, const QByteArray&)> cb);
     // 搜索分页(ANDROID 客户端):continuation token 只能由上一页响应给出,
     // 因此必须按序翻页。key=关键词;value: page → 取该页所需 token。
     // 上限 16 个关键词(超出清空,防长跑泄漏)。
     QMap<QString, QMap<int, QString>> m_searchTokens;
+    // 作者页 browse 响应缓存(uid → body):userInfo 与 userVideos 共用一次请求。
+    // 上限 16 个 uid(超出清空,防长跑泄漏)。
+    QMap<QString, QByteArray> m_channelCache;
     // visitorId:X-Goog-Visitor-Id 头(与 body 里 client.visitorData 同值)。
     // 实测:缺此头时 search/player 一律 backgroundPromoRenderer(空结果/需登录),
     // 有它 + Origin/Referer 即正常(WEB 游客态)。
