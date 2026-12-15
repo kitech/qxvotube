@@ -19,6 +19,18 @@ bool extractRouterData(const QByteArray& html, JRoot& out) {
     return out.ok();
 }
 
+/* celebrities → author(前两名, 以 / 连接; 多数条目没有该数据). */
+static void fillCelebs(const cJSON* vd, VideoItem* vi) {
+    cJSON* celebs = jarr(vd, "celebrities");
+    QString authors;
+    for (int k = 0; k < jsize(celebs) && k < 2; ++k) {
+        const QString nm = jstr(jat(celebs, k), "name");
+        if (!nm.isEmpty())
+            authors = authors.isEmpty() ? nm : authors + "/" + nm;
+    }
+    vi->author = authors;
+}
+
 QList36<VideoItem> searchList(cJSON* root, int page, bool* hasMore) {
     cJSON* list = jarr(root, "searchList");
     QList36<VideoItem> items;
@@ -27,22 +39,15 @@ QList36<VideoItem> searchList(cJSON* root, int page, bool* hasMore) {
         const cJSON* vd = jobj(it, "video_data");
         VideoItem vi;
         vi.id    = jstr(vd, "series_id");
-        // M7:详情页地址;系列页无发布时间字段 → publishMs 留 0
+        // M7:详情页地址;create_time 为发布时间(Unix 秒)
         if (!vi.id.isEmpty())
             vi.webUrl = qFromUtf8("https://hongguoduanju.com/detail?series_id=")
                         + vi.id;
         vi.title = jstr(vd, "series_title");
         if (vi.title.isEmpty()) vi.title = jstr(it, "name");
         vi.cover = jstr(vd, "series_cover");
-        // 主演取前两名为 author 形态(允许空)
-        cJSON* celebs = jarr(vd, "celebrities");
-        QString authors;
-        for (int k = 0; k < jsize(celebs) && k < 2; ++k) {
-            const QString nm = jstr(jat(celebs, k), "name");
-            if (!nm.isEmpty())
-                authors = authors.isEmpty() ? nm : authors + "/" + nm;
-        }
-        vi.author = authors;
+        fillCelebs(vd, &vi);
+        vi.publishMs = jint(vd, "create_time") * 1000;
         QStringList cats;
         cJSON* cls = jarr(vd, "category_list");
         for (int k = 0; k < jsize(cls) && k < 3; ++k)
@@ -75,6 +80,8 @@ static void sectionItems(const cJSON* sec, QList36<VideoItem>* out) {
         if (!vi.id.isEmpty())
             vi.webUrl = qFromUtf8("https://hongguoduanju.com/detail?series_id=")
                         + vi.id;
+        fillCelebs(it, &vi);
+        vi.publishMs = jint(it, "create_time") * 1000;
         vi.extra.insert(qFromUtf8("intro"), jstr(it, "series_intro"));
         vi.extra.insert(qFromUtf8("episodeCnt"),
                         (long long)jint(it, "episode_cnt"));
@@ -158,6 +165,7 @@ QList36<VideoItem> rankList(cJSON* root, int page, bool* hasMore) {
                     qFromUtf8("https://hongguoduanju.com/detail?series_id=") + vi.id;
             }
         }
+        vi.publishMs = jint(it, "create_time") * 1000;   /* 无该字段则保持 0 */
         vi.extra.insert(qFromUtf8("rank"), (long long)jint(it, "rank"));
         vi.extra.insert(qFromUtf8("heatText"), jstr(it, "heatText"));
         vi.extra.insert(qFromUtf8("scoreText"), jstr(it, "scoreText"));
