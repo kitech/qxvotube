@@ -189,6 +189,34 @@ static void parseBrowseItems(const QString& html, QList36<VideoItem>& out)
     }
 }
 
+/* /cnapi/browse JSON(站点网格真实数据源): 30 条/页 + 下一页游标。 */
+static bool parseBrowseJson(const QString& body, QList36<VideoItem>& out,
+                            QString* next)
+{
+    JRoot j(utf8Bytes(body));
+    if (!j.p) return false;
+    cJSON* list = jarr(jobj(j.p, "grid"), "list");
+    if (!list) return false;
+    for (int i = 0; i < jsize(list); ++i) {
+        cJSON* it = jat(list, i);
+        const QString mu = jstr(it, "mediaUrl");
+        if (mu.isEmpty()) continue;
+        VideoItem vi;
+        vi.id = rtIdFromHref(siteBase() + mu);
+        if (vi.id.isEmpty()) continue;
+        vi.title = jstr(it, "title");
+        if (vi.title.isEmpty()) vi.title = vi.id;
+        vi.cover = jstr(it, "posterUri");
+        const QString cs = jstr(jobj(it, "criticsScore"), "scorePercent");
+        if (!cs.isEmpty()) vi.extra.insert(qFromUtf8("rating"), QVariant(cs));
+        const QString as = jstr(jobj(it, "audienceScore"), "scorePercent");
+        if (!as.isEmpty()) vi.extra.insert(qFromUtf8("audience"), QVariant(as));
+        out.append(vi);
+    }
+    if (next) *next = jstr(jobj(j.p, "pageInfo"), "endCursor");
+    return true;
+}
+
 void RottenTomatoesProvider::search(const QString& kw, int page, SearchCb cb)
 {
     Q_UNUSED(page);   // 搜索页翻页由 JS 驱动, 只取第一页
@@ -230,20 +258,13 @@ void RottenTomatoesProvider::search(const QString& kw, int page, SearchCb cb)
 
 void RottenTomatoesProvider::homeFeed(int page, SearchCb cb)
 {
-    Q_UNUSED(page);
-    fetchPage(siteBase() + qFromUtf8("/browse/movies_at_home/sort:popular"),
-              [cb](const Result& r, const QString& html) {
-        if (r.code != Err::Ok) { cb(r, QList36<VideoItem>(), false); return; }
-        QList36<VideoItem> out;
-        parseBrowseItems(html, out);
-        cb(Result::ok(), out, false);
-    });
+    browse(qFromUtf8("movies_at_home"), page, cb);
 }
 
 void RottenTomatoesProvider::categories(
     std::function<void(const Result&, const QList36<CategoryItem>&)> cb)
 {
-    fetchPage(siteBase() + qFromUtf8("/browse/movies_in_theaters/"),
+    fetchPage(siteBase() + qFromUtf8("/browse/movies_at_home/"),
               [cb](const Result& r, const QString& html) {
         if (r.code != Err::Ok) { cb(r, QList36<CategoryItem>()); return; }
         QList36<CategoryItem> cats;
@@ -254,18 +275,28 @@ void RottenTomatoesProvider::categories(
             const int p = qIndexOf(html, open, pos);
             if (p < 0) break;
             const int st = p + open.length();
-            int en = qIndexOf(html, qFromUtf8("\""), st);
+            const int en = qIndexOf(html, qFromUtf8("\""), st);
             if (en < 0) break;
             QString key = html.mid(st, en - st);
             pos = en + 1;
-            /* 形如 movies_in_theaters/sort:popular:~x: 只取首段作为分类 key。 */
-            const int cut = qIndexOf(key, qFromUtf8("/"));
-            if (cut >= 0) key = key.left(cut);
+            while (!key.isEmpty() && key[key.length() - 1] == QChar('/'))
+                key = key.left(key.length() - 1);
             if (key.isEmpty() || seen.contains(key)) continue;
+            /* 组合过滤(带 ~)不单独成 chip; 列表/排序/平台/高分都可作为入口
+             * (categoryFeed 原样把它拼进 /cnapi/browse/<key>)。 */
+            if (qIndexOf(key, qFromUtf8("~")) >= 0) continue;
             seen.append(key);
-            QString name = key;
-            name.replace(QChar('_'), QChar(' '));
+            /* 页面锚文本即显示名(如 Netflix / Most Popular Streaming movies)。 */
+            const int gt = qIndexOf(html, qFromUtf8(">"), en);
+            const int close = gt >= 0 ? qIndexOf(html, qFromUtf8("</a>"), gt) : -1;
+            QString name = close >= 0
+                ? stripTags(html.mid(gt + 1, close - gt - 1)) : QString();
+            if (name.isEmpty()) {
+                name = key;
+                name.replace(QChar('_'), QChar(' '));
+            }
             cats.append(CategoryItem(key, name));
+            if (cats.size() >= 30) break;
         }
         cb(Result::ok(), cats);
     });
@@ -273,14 +304,41 @@ void RottenTomatoesProvider::categories(
 
 void RottenTomatoesProvider::categoryFeed(const QString& key, int page, SearchCb cb)
 {
-    Q_UNUSED(page);
     if (key.isEmpty()) { homeFeed(page, cb); return; }
-    fetchPage(siteBase() + qFromUtf8("/browse/") + key + qFromUtf8("/"),
-              [cb](const Result& r, const QString& html) {
-        if (r.code != Err::Ok) { cb(r, QList36<VideoItem>(), false); return; }
-        QList36<VideoItem> out;
-        parseBrowseItems(html, out);
-        cb(Result::ok(), out, false);
+    browse(key, page, cb);
+}
+
+/* cnapi browse: 站点网格自己的 JSON(30 条/页, 带评分与游标); 失败回退 HTML.
+ * 游标按 list 记住, UI 顺序翻页时 page>1 才能续上。 */
+void RottenTomatoesProvider::browse(const QString& list, int page, SearchCb cb)
+{
+    QString after;
+    if (page > 1) after = qMapValue(m_browseNext, list);
+    if (page > 1 && after.isEmpty()) {
+        cb(Result::ok(), QList36<VideoItem>(), false);
+        return;
+    }
+    QString url = siteBase() + qFromUtf8("/cnapi/browse/") + list;
+    if (!after.isEmpty()) url += qFromUtf8("?after=") + urlEncode(after);
+    fetchPage(url, [this, list, page, cb](const Result& r, const QString& body) {
+        if (r.code == Err::Ok) {
+            QList36<VideoItem> out;
+            QString next;
+            if (parseBrowseJson(body, out, &next) && !out.isEmpty()) {
+                m_browseNext.insert(list, next);
+                cb(Result::ok(), out, !next.isEmpty());
+                return;
+            }
+        }
+        if (page > 1) { cb(Result::ok(), QList36<VideoItem>(), false); return; }
+        /* 回退: 人看的 browse 页(无分页). */
+        fetchPage(siteBase() + qFromUtf8("/browse/") + list + qFromUtf8("/"),
+                  [cb](const Result& r2, const QString& html) {
+            if (r2.code != Err::Ok) { cb(r2, QList36<VideoItem>(), false); return; }
+            QList36<VideoItem> out;
+            parseBrowseItems(html, out);
+            cb(Result::ok(), out, false);
+        });
     });
 }
 

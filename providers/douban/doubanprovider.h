@@ -39,6 +39,8 @@ public:
 
 private:
     void get(const QString& url, const QString& referer, NetClient::Callback cb);
+    void hotFeed(const QString& kind, const QString& category, const QString& type,
+                 int page, SearchCb cb);
 
     ProxyConfig m_proxy;
     NetClient m_net;

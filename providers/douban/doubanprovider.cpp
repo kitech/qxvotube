@@ -185,13 +185,21 @@ void DoubanProvider::search(const QString& kw, int page, SearchCb cb)
 
 void DoubanProvider::homeFeed(int page, SearchCb cb)
 {
+    hotFeed(qFromUtf8("movie"), qFromUtf8("热门"), qFromUtf8("全部"), page, cb);
+}
+
+/* 电影/剧集/综艺热榜: 同一 rexxar 结构, 仅 kind/category/type 不同。 */
+void DoubanProvider::hotFeed(const QString& kind, const QString& category,
+                             const QString& type, int page, SearchCb cb)
+{
     const int count = 20;
     const int start = (page > 0 ? page - 1 : 0) * count;
-    const QString url = apiBase() + qFromUtf8("/subject/recent_hot/movie?start=")
+    const QString url = apiBase() + qFromUtf8("/subject/recent_hot/")
+        + kind + qFromUtf8("?start=")
         + QString::number(start)
         + qFromUtf8("&limit=") + QString::number(count)
-        + qFromUtf8("&category=") + urlEncode(qFromUtf8("热门"))
-        + qFromUtf8("&type=") + urlEncode(qFromUtf8("全部"));
+        + qFromUtf8("&category=") + urlEncode(category)
+        + qFromUtf8("&type=") + urlEncode(type);
     get(url, mobReferer(), [cb, start, count](const NetResponse& nr) {
         if (!nr.error.isEmpty()) {
             cb(netFail(nr, qFromUtf8("home")), QList36<VideoItem>(), false);
@@ -244,6 +252,9 @@ void DoubanProvider::categories(
             const QString t = jstrVal(jat(tags, i));
             if (!t.isEmpty()) cats.append(CategoryItem(t, t));
         }
+        /* 剧集/综艺: j/ 标签没有, 走 rexxar 的 tv 热榜; @ 前缀避免与标签同名。 */
+        cats.append(CategoryItem(qFromUtf8("@tv"), qFromUtf8("电视剧")));
+        cats.append(CategoryItem(qFromUtf8("@show"), qFromUtf8("综艺")));
         cb(Result::ok(), cats);
     });
 }
@@ -251,6 +262,10 @@ void DoubanProvider::categories(
 void DoubanProvider::categoryFeed(const QString& key, int page, SearchCb cb)
 {
     if (key.isEmpty()) { homeFeed(page, cb); return; }
+    if (key == qFromUtf8("@tv"))
+        { hotFeed(qFromUtf8("tv"), qFromUtf8("tv"), qFromUtf8("tv"), page, cb); return; }
+    if (key == qFromUtf8("@show"))
+        { hotFeed(qFromUtf8("tv"), qFromUtf8("show"), qFromUtf8("show"), page, cb); return; }
     const int count = 20;
     const int start = (page > 0 ? page - 1 : 0) * count;
     const QString url = qFromUtf8("https://movie.douban.com/j/search_subjects?type=movie&tag=")
@@ -292,7 +307,7 @@ void DoubanProvider::categoryFeed(const QString& key, int page, SearchCb cb)
 void DoubanProvider::detail(const QString& id, DetailCb cb)
 {
     const QString url = apiBase() + qFromUtf8("/movie/") + id;
-    get(url, mobReferer(), [id, cb](const NetResponse& nr) {
+    get(url, mobReferer(), [this, id, cb](const NetResponse& nr) {
         if (!nr.error.isEmpty()) { cb(netFail(nr, qFromUtf8("detail")), VideoItem(), QList36<VideoItem>()); return; }
         if (!nr.ok()) { cb(httpFail(nr, qFromUtf8("detail")), VideoItem(), QList36<VideoItem>()); return; }
         JRoot j(nr.body);
@@ -328,7 +343,28 @@ void DoubanProvider::detail(const QString& id, DetailCb cb)
                 rt += qFromUtf8(" (") + QString::number(cnt) + QChar(')');
             if (!rt.isEmpty()) vi.extra.insert(qFromUtf8("rating"), QVariant(rt));
         }
-        cb(Result::ok(), vi, QList36<VideoItem>());
+        /* 评分分布: 附加请求, 失败不影响详情。 */
+        const QString rurl = apiBase() + qFromUtf8("/movie/") + id
+                             + qFromUtf8("/rating");
+        get(rurl, mobReferer(), [this, vi, cb](const NetResponse& nr2) {
+            VideoItem out = vi;
+            if (nr2.error.isEmpty() && nr2.ok()) {
+                JRoot jr(nr2.body);
+                cJSON* stats = jr.p ? jarr(jr.p, "stats") : 0;
+                QString dist;
+                for (int i = jsize(stats) - 1; i >= 0; --i) {
+                    const cJSON* v = jat(stats, i);
+                    if (!cJSON_IsNumber(v)) continue;
+                    if (!dist.isEmpty()) dist += qFromUtf8(" · ");
+                    dist += QString::number(i + 1) + qFromUtf8("星 ")
+                          + QString::number(v->valuedouble * 100.0, 'f', 0)
+                          + QChar('%');
+                }
+                if (!dist.isEmpty())
+                    out.extra.insert(qFromUtf8("ratingDist"), QVariant(dist));
+            }
+            cb(Result::ok(), out, QList36<VideoItem>());
+        });
     });
 }
 
@@ -342,32 +378,55 @@ void DoubanProvider::resolve(const QString& id, ResolveCb cb)
 
 void DoubanProvider::comments(const QString& id, const QString& cursor, CommentsCb cb)
 {
+    /* 游标带流前缀: "i<start>"=短评, "r<start>"=长评; 短评翻完自动接长评。 */
     const int count = 20;
-    const int start = cursor.isEmpty() ? 0 : cursor.toInt();
-    const QString url = apiBase() + qFromUtf8("/movie/") + id
-        + qFromUtf8("/interests?count=") + QString::number(count)
-        + qFromUtf8("&order_by=hot&start=") + QString::number(start);
-    get(url, mobReferer(), [cb, start, count](const NetResponse& nr) {
+    bool longForm = false;
+    int start = 0;
+    if (!cursor.isEmpty()) {
+        longForm = (cursor[0] == QChar('r'));
+        start = cursor.mid(1).toInt();
+    }
+    QString url = apiBase() + qFromUtf8("/movie/") + id + qFromUtf8("/")
+        + (longForm ? qFromUtf8("reviews") : qFromUtf8("interests"))
+        + qFromUtf8("?count=") + QString::number(count)
+        + qFromUtf8("&start=") + QString::number(start);
+    if (!longForm) url += qFromUtf8("&order_by=hot");
+    get(url, mobReferer(), [cb, start, count, longForm](const NetResponse& nr) {
         if (!nr.error.isEmpty()) { cb(netFail(nr, qFromUtf8("comments")), QList36<CommentItem>(), QString()); return; }
         if (!nr.ok()) { cb(httpFail(nr, qFromUtf8("comments")), QList36<CommentItem>(), QString()); return; }
         JRoot j(nr.body);
         if (!j.p) { cb(parseFail(qFromUtf8("comments")), QList36<CommentItem>(), QString()); return; }
         QList36<CommentItem> out;
-        cJSON* arr = jarr(j.p, "interests");
+        cJSON* arr = jarr(j.p, longForm ? "reviews" : "interests");
         for (int i = 0; i < jsize(arr); ++i) {
             cJSON* it = jat(arr, i);
             CommentItem ci;
             ci.id = jstr(it, "id");
             ci.author = jstr(jobj(it, "user"), "name");
-            ci.text = jstr(it, "comment");
             ci.time = parseDbTime(jstr(it, "create_time"));
+            if (longForm) {
+                const QString title = jstr(it, "title");
+                const QString ab = jstr(it, "abstract");
+                ci.text = title.isEmpty() ? ab
+                                         : (title + qFromUtf8(": ") + ab);
+                ci.replyCount = jint(it, "comments_count");
+            } else {
+                ci.text = jstr(it, "comment");
+            }
             if (ci.text.isEmpty()) continue;
             out.append(ci);
         }
         const qint64 total = jint(j.p, "total");
         QString next;
-        if (total > 0 && start + count < total)
-            next = QString::number(start + count);
+        if (total > 0 && start + count < total) {
+            next = (longForm ? qFromUtf8("r") : qFromUtf8("i"))
+                   + QString::number(start + count);
+        } else if (!longForm) {
+            next = qFromUtf8("r0");   /* 短评到底: 继续长评 */
+        }
+        /* 匿名短评上限(实测 start>=140 返回空, total 仍很大): 别让"加载更多"空转。 */
+        if (!longForm && out.isEmpty())
+            next = qFromUtf8("r0");
         cb(Result::ok(), out, next);
     });
 }

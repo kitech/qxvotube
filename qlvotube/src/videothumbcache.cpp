@@ -144,6 +144,9 @@ QString refererFor(const QString& url)
         || host.contains(qFromUtf8("douyinpic"))
         || host.contains(qFromUtf8("bytedance")))
         return qFromUtf8("https://hongguoduanju.com/");
+    /* 豆瓣图床无 Referer 返回 418(实测), 带电影页 Referer 才给图. */
+    if (host.endsWith(qFromUtf8("doubanio.com")))
+        return qFromUtf8("https://movie.douban.com/");
     return QString();
 }
 

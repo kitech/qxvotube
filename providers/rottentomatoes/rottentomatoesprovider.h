@@ -38,12 +38,14 @@ public:
 
 private:
     void get(const QString& url, NetClient::Callback cb);
+    void browse(const QString& list, int page, SearchCb cb);
     void fetchPage(const QString& url, std::function<void(const Result&,
                                                           const QString&)> cb);
 
     ProxyConfig m_proxy;
     NetClient m_net;
     int m_gen;
+    QMap<QString, QString> m_browseNext;   /* list → cnapi 下一页游标 */
 };
 
 } // namespace qxv

@@ -63,6 +63,8 @@ MediaDetailDialog::MediaDetailDialog(const qxv::VideoItem& item, QWidget* parent
     if (!country.isEmpty()) meta.append(qFromUtf8("地区: ") + country);
     const QString rating = ex(m_item.extra, "rating");
     if (!rating.isEmpty()) meta.append(qFromUtf8("评分: ") + rating);
+    const QString dist = ex(m_item.extra, "ratingDist");
+    if (!dist.isEmpty()) meta.append(qFromUtf8("评分分布: ") + dist);
     const QString audience = ex(m_item.extra, "audience");
     if (!audience.isEmpty()) meta.append(qFromUtf8("观众分: ") + audience);
     const QString director = ex(m_item.extra, "director");
