@@ -45,11 +45,13 @@ public:
 
 private:
     void apiGet(const QString& path, const QString& query,
-                std::function<void(const NetResponse&)> cb);
+                std::function<void(const NetResponse&)> cb,
+                const QString& referer = QString());
     void recommendFeed(int page, SearchCb cb);
     void dynamicFeed(int page, SearchCb cb);
     // WBI 签名(用户空间接口必需): nav 取 key → mixin → 参数排序签名
     void ensureWbi(std::function<void()> done);
+    void requestUserVideos(const QString& uid, int page, SearchCb cb, int attempt);
     ProxyConfig m_proxy;
     QVariantMap m_cred;
     NetClient m_net;

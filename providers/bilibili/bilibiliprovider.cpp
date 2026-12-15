@@ -38,6 +38,13 @@ void BilibiliProvider::cancel() {
 
 static const char* kMod = "bilibili";
 
+/* Qt3 的 qToUtf8 size() 含尾 NUL: 签名/哈希前按有效长度取字节。 */
+static int utf8Len(const QByteArray& b) {
+    int n = (int)b.size();
+    while (n > 0 && b[n - 1] == '\0') --n;
+    return n;
+}
+
 // 校验 REST 信封:code!=0 → 风控映射;root 在 root 输出(调用方持 JRoot)
 // ctx:凭证状态(用于区分"游客需登录"与"凭证失效")
 static Result checkApi(const QByteArray& body, JRoot& root,
@@ -68,7 +75,8 @@ static Result checkApi(const QByteArray& body, JRoot& root,
 
 
 void BilibiliProvider::apiGet(const QString& path, const QString& query,
-                              std::function<void(const NetResponse&)> cb) {
+                              std::function<void(const NetResponse&)> cb,
+                              const QString& referer) {
     /* CookieJar 必须挂到 NetClient,否则 buvid3/登录 cookie 都不会被回存 */
     if (!m_jarInit) {
         m_net.setCookieJar(&m_jar);
@@ -88,8 +96,8 @@ void BilibiliProvider::apiGet(const QString& path, const QString& query,
         const QString warmPx = effectiveProxy(m_proxy, mustProxy(), kMod);
         if (!warmPx.isEmpty()) warm.proxy = warmPx;
         /* 预热完成后再发真实请求(顺序化,确保 buvid3 已就绪) */
-        m_net.send(warm, [this, path, query, cb](const NetResponse&) {
-            this->apiGet(path, query, cb);
+        m_net.send(warm, [this, path, query, cb, referer](const NetResponse&) {
+            this->apiGet(path, query, cb, referer);
         });
         return;
     }
@@ -100,7 +108,14 @@ void BilibiliProvider::apiGet(const QString& path, const QString& query,
              qFromUtf8("zh-CN,en-US")).headers)
         req.headers.append(h);
     req.headers.append(qMakePair(qFromUtf8("Referer"),
-        qFromUtf8("https://www.bilibili.com/")));
+        referer.isEmpty() ? qFromUtf8("https://www.bilibili.com/") : referer));
+    if (!referer.isEmpty()) {
+        /* Origin = scheme://authority: 空间接口校验同源。 */
+        const int se = qIndexOf(referer, qFromUtf8("://"));
+        const int sl = se >= 0 ? qIndexOf(referer, QChar('/'), se + 3) : -1;
+        req.headers.append(qMakePair(qFromUtf8("Origin"),
+            sl > 0 ? referer.left(sl) : referer));
+    }
     const QString token = qMapValue(m_cred, qFromUtf8("cookie"), QVariant()).toString();
     if (!token.isEmpty()) {
         req.headers.append({ "Cookie", token });
@@ -740,8 +755,9 @@ static QString wbiFileKey(const QString& url) {
 static QString wbiPercentEncode(const QString& s) {
     static const char* hex = "0123456789ABCDEF";
     const QByteArray u = qToUtf8(s);
+    const int un = utf8Len(u);
     QString out;
-    for (int i = 0; i < u.size(); ++i) {
+    for (int i = 0; i < un; ++i) {
         const unsigned char c = (unsigned char)u[i];
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
             || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~')
@@ -786,7 +802,9 @@ static QString wbiSign(std::vector<std::pair<QString, QString> > params,
         query += wbiPercentEncode(params[i].first) + QChar('=')
                  + wbiPercentEncode(v);
     }
-    return query + qFromUtf8("&w_rid=") + md5Hex(qToUtf8(query + mixinKey));
+    const QByteArray raw = qToUtf8(query + mixinKey);
+    return query + qFromUtf8("&w_rid=")
+           + md5Hex(qbaFromData(raw.data(), utf8Len(raw)));
 }
 
 void BilibiliProvider::ensureWbi(std::function<void()> done) {
@@ -842,7 +860,7 @@ static qint64 biliLengthMs(const QString& s) {
     return v * 1000;
 }
 
-// ── 作者投稿: WBI 签名空间接口(可能需登录, 失败显式 Err) ────────
+// ── 作者投稿: WBI 签名空间接口(风控重点, 失败显式 Err) ────────
 void BilibiliProvider::userVideos(const QString& uid, int page, SearchCb cb) {
     ensureWbi([this, uid, page, cb]() {
         if (m_wbiMixinKey.isEmpty()) {
@@ -850,45 +868,68 @@ void BilibiliProvider::userVideos(const QString& uid, int page, SearchCb cb) {
                qFromUtf8("bilibili: WBI key 获取失败")), {}, false);
             return;
         }
-        std::vector<std::pair<QString, QString> > ps;
-        ps.push_back(std::make_pair(qFromUtf8("mid"), uid));
-        ps.push_back(std::make_pair(qFromUtf8("pn"),
-                                    QString::number(page < 1 ? 1 : page)));
-        ps.push_back(std::make_pair(qFromUtf8("ps"), QString::number(20)));
-        ps.push_back(std::make_pair(qFromUtf8("order"), qFromUtf8("pubdate")));
-        ps.push_back(std::make_pair(qFromUtf8("tid"), QString::number(0)));
-        const QString qs = wbiSign(ps, m_wbiMixinKey);
-        apiGet(qFromUtf8("/x/space/wbi/arc/search"), qs,
-               [this, cb, uid, page](const NetResponse& r) {
-            if (!r.ok()) {
-                cb(Result::fail(Err::Network, r.error), {}, false);
+        requestUserVideos(uid, page, cb, 1);
+    });
+}
+
+/* 空间投稿即使签名正确也常回 -352(风控)/-799(频率): 每次重试都重新签名。 */
+void BilibiliProvider::requestUserVideos(const QString& uid, int page,
+                                         SearchCb cb, int attempt) {
+    std::vector<std::pair<QString, QString> > ps;
+    ps.push_back(std::make_pair(qFromUtf8("mid"), uid));
+    ps.push_back(std::make_pair(qFromUtf8("pn"),
+                                QString::number(page < 1 ? 1 : page)));
+    ps.push_back(std::make_pair(qFromUtf8("ps"), QString::number(20)));
+    ps.push_back(std::make_pair(qFromUtf8("order"), qFromUtf8("pubdate")));
+    ps.push_back(std::make_pair(qFromUtf8("tid"), QString::number(0)));
+    /* 风控参数: 缺 dm_img_* 必回 -352; 带上也只是降低概率。 */
+    ps.push_back(std::make_pair(qFromUtf8("platform"), qFromUtf8("web")));
+    ps.push_back(std::make_pair(qFromUtf8("web_location"), QString::number(1550101)));
+    ps.push_back(std::make_pair(qFromUtf8("order_avoided"), qFromUtf8("true")));
+    ps.push_back(std::make_pair(qFromUtf8("dm_img_list"), qFromUtf8("[]")));
+    ps.push_back(std::make_pair(qFromUtf8("dm_img_str"), qFromUtf8("V2ViR0wgMS")));
+    ps.push_back(std::make_pair(qFromUtf8("dm_cover_img_str"),
+                                qFromUtf8("SW50ZWwoUikgSEQgR3JhcGhpY3NJbnRlbA")));
+    const QString qs = wbiSign(ps, m_wbiMixinKey);
+    const QString spaceRef = qFromUtf8("https://space.bilibili.com/") + uid;
+    apiGet(qFromUtf8("/x/space/wbi/arc/search"), qs,
+           [this, cb, uid, page, attempt, spaceRef](const NetResponse& r) {
+        if (!r.ok()) {
+            cb(Result::fail(Err::Network, r.error), {}, false);
+            return;
+        }
+        JRoot root;
+        const Result res = checkApi(r.body, root, credContext(m_cred));
+        if (res.code != Err::Ok) {
+            const int code = root.p ? (int)jint(root.p, "code", 0) : 0;
+            if ((code == -352 || code == -799) && attempt < 3) {
+                requestUserVideos(uid, page, cb, attempt + 1);
                 return;
             }
-            JRoot root;
-            const Result res = checkApi(r.body, root, credContext(m_cred));
-            if (res.code != Err::Ok) { cb(res, {}, false); return; }
-            const cJSON* data = jobj(root.p, "data");
-            cJSON* vlist = jarr(jobj(data, "list"), "vlist");
-            QList36<VideoItem> items;
-            for (int i = 0; i < jsize(vlist); ++i) {
-                const cJSON* v = jat(vlist, i);
-                VideoItem vi;
-                vi.id = jstr(v, "bvid");
-                if (vi.id.isEmpty()) continue;
-                vi.title = jstr(v, "title");
-                vi.author = jstr(v, "author");
-                vi.uid = uid;
-                vi.cover = jstr(v, "pic");
-                vi.publishMs = jint(v, "created") * 1000;
-                vi.durationMs = biliLengthMs(jstr(v, "length"));
-                vi.stats.viewCount = jint(v, "play");
-                vi.stats.replyCount = jint(v, "comment");
-                vi.webUrl = qFromUtf8("https://www.bilibili.com/video/") + vi.id;
-                items.append(vi);
-            }
-            const int count = jint(jobj(data, "page"), "count");
-            cb(Result::ok(), items, page * 20 < count);
-        });
-    });
+            cb(res, {}, false);
+            return;
+        }
+        const cJSON* data = jobj(root.p, "data");
+        cJSON* vlist = jarr(jobj(data, "list"), "vlist");
+        QList36<VideoItem> items;
+        for (int i = 0; i < jsize(vlist); ++i) {
+            const cJSON* v = jat(vlist, i);
+            VideoItem vi;
+            vi.id = jstr(v, "bvid");
+            if (vi.id.isEmpty()) continue;
+            vi.title = jstr(v, "title");
+            vi.author = jstr(v, "author");
+            vi.uid = uid;
+            vi.cover = jstr(v, "pic");
+            vi.publishMs = jint(v, "created") * 1000;
+            vi.durationMs = biliLengthMs(jstr(v, "length"));
+            vi.stats.viewCount = jint(v, "play");
+            vi.stats.replyCount = jint(v, "comment");
+            vi.webUrl = qFromUtf8("https://www.bilibili.com/video/") + vi.id;
+            items.append(vi);
+        }
+        const int count = jint(jobj(data, "page"), "count");
+        cb(Result::ok(), items, page * 20 < count);
+    }, spaceRef);
 }
 } // namespace qxv
