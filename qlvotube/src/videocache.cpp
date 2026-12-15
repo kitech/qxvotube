@@ -259,6 +259,16 @@ static bool sendStr(int fd, const QString& s)
     return sendAll(fd, b.data(), n);
 }
 
+/* 文本转 UTF-8 字节: Qt3 的 qToUtf8 size() 含尾 NUL, 写文件/发响应体前去掉,
+ * 否则 .norm 比较恒不等(每次都误判 HLS 结构变化重置缓存), Content-Length 也多 1. */
+static QByteArray qbaUtf8Text(const QString& s)
+{
+    const QByteArray b = qToUtf8(s);
+    int n = (int)b.size();
+    if (n > 0 && b.data()[n - 1] == '\0') --n;
+    return qbaFromData(b.data(), n);
+}
+
 /* HTTP/1.1 chunked 分块: 无总长时让客户端能识别“上游中断”而非正常 EOF. */
 static bool sendChunk(int fd, const char* p, size_t n)
 {
@@ -379,6 +389,36 @@ static QString resolveUrl(const QString& base, const QString& ref)
         if (k + 1 < (int)segs.size()) path += QChar('/');
     }
     return scheme + qFromUtf8("://") + authority + path;
+}
+
+/* HLS 本地重写后的分片 URI 必须带 ffmpeg 认得的媒体扩展名: hls demuxer 默认
+ * extension_picky=1, 无扩展名会被 allowed_segment_extensions 拒收
+ * ("URL ... is not in allowed_segment_extensions") → parse_playlist 失败.
+ * 优先沿用源 URI 的媒体扩展名(ffmpeg 探针按扩展名加分), 否则用 fallback. */
+static QString pickHlsSegExt(const QString& url, const QString& fallback)
+{
+    QString p = url;
+    int cut = qIndexOf(p, qFromUtf8("?"));
+    if (cut >= 0) p = p.left(cut);
+    cut = qIndexOf(p, qFromUtf8("#"));
+    if (cut >= 0) p = p.left(cut);
+    const int slash = qLastIndexOf(p, qFromUtf8("/"));
+    const QString base = slash >= 0 ? p.mid(slash + 1) : p;
+    const int dot = qLastIndexOf(base, qFromUtf8("."));
+    if (dot > 0 && dot + 1 < (int)base.length()) {
+        const QString ext = qToLower(base.mid(dot + 1));
+        static const char* const kAllowed[] = {
+            "3gp", "aac", "ac3", "avi", "cmfa", "cmfv", "eac3", "ec3",
+            "flac", "fmp4", "html", "m4a", "m4s", "m4v", "mkv", "mov",
+            "mp2", "mp3", "mp4", "mpeg", "mpegts", "mpg", "oga", "ogg",
+            "ogv", "ts", "vob", "vtt", "wav", "webm", "webvtt", 0
+        };
+        for (int i = 0; kAllowed[i] != 0; ++i) {
+            if (ext == qFromUtf8(kAllowed[i]))
+                return qFromUtf8(".") + ext;
+        }
+    }
+    return fallback;
 }
 
 static bool hlsIsMaster(const QStringList& lines)
@@ -829,7 +869,7 @@ void VideoCache::saveIndexLocked()
         line += QChar('\n');
         out += line;
     }
-    writeFileAtomic(path, qToUtf8(out));
+    writeFileAtomic(path, qbaUtf8Text(out));
 }
 
 VideoCacheEntry* VideoCache::findEntryLocked(const QString& key)
@@ -1953,13 +1993,13 @@ void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEnt
     splitLines(text, lines);
     if (hlsIsDrm(lines)) {
         /* DRM: 原样透传, 子资源由播放器直连源站. */
-        sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qToUtf8(text), headOnly);
+        sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qbaUtf8Text(text), headOnly);
         return;
     }
     const bool master = hlsIsMaster(lines);
     if (!master && !hlsHasEndlist(lines)) {
         /* live: 原样透传(只缓存 VOD). */
-        sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qToUtf8(text), headOnly);
+        sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qbaUtf8Text(text), headOnly);
         return;
     }
 
@@ -1994,11 +2034,11 @@ void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEnt
             invalidateHlsVariant(cacheDir, prefix, sub.playlistId, sub.entryKey);
         }
         if (changed || oldNorm.isEmpty())
-            writeFileAtomic(normPath, qToUtf8(norm));
+            writeFileAtomic(normPath, qbaUtf8Text(norm));
     }
 
     /* 原始 manifest 快照: 回源失败时回退. */
-    writeFileAtomic(snapPath, qToUtf8(text));
+    writeFileAtomic(snapPath, qbaUtf8Text(text));
 
     QString salt;
     pthread_mutex_lock(&m_mu);
@@ -2149,9 +2189,6 @@ void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEnt
                             }
                         }
                     }
-                    const QString rel = qFromUtf8("p") + QString::number(plid)
-                                        + qFromUtf8("/init") + QString::number(ii);
-                    lines[i] = replaceAttrValue(l2, qFromUtf8("URI"), baseLocal + rel);
                     HlsSub s;
                     s.entryKey = sub.entryKey;
                     s.kind = qFromUtf8("init");
@@ -2160,6 +2197,10 @@ void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEnt
                     s.index = ii;
                     s.rangeStart = rs;
                     s.rangeEnd = re;
+                    const QString rel = qFromUtf8("p") + QString::number(plid)
+                                        + qFromUtf8("/init") + QString::number(ii)
+                                        + pickHlsSegExt(s.url, qFromUtf8(".mp4"));
+                    lines[i] = replaceAttrValue(l2, qFromUtf8("URI"), baseLocal + rel);
                     m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
                 }
                 continue;
@@ -2180,8 +2221,6 @@ void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEnt
             pendingLen = -1;
             pendingOff = -1;
             const int sq = seq++;
-            const QString rel = qFromUtf8("p") + QString::number(plid)
-                                + qFromUtf8("/s") + QString::number(sq);
             HlsSub s;
             s.entryKey = sub.entryKey;
             s.kind = qFromUtf8("segment");
@@ -2190,6 +2229,9 @@ void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEnt
             s.index = sq;
             s.rangeStart = rs;
             s.rangeEnd = re;
+            const QString rel = qFromUtf8("p") + QString::number(plid)
+                                + qFromUtf8("/s") + QString::number(sq)
+                                + pickHlsSegExt(s.url, qFromUtf8(".ts"));
             m_hlsSubs.insert(prefix + qFromUtf8("/") + rel, s);
             lines[i] = baseLocal + rel;
         }
@@ -2202,7 +2244,7 @@ void VideoCache::serveHlsPlaylist(int fd, const HlsSub& sub, const VideoCacheEnt
         rewritten += lines[i];
         rewritten += QChar('\n');
     }
-    sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qToUtf8(rewritten), headOnly);
+    sendHttpResponse(fd, 200, qFromUtf8("OK"), playlistCt, qbaUtf8Text(rewritten), headOnly);
 }
 
 namespace {
