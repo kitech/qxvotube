@@ -1586,6 +1586,21 @@ void MainWindow::tryPlayTrack(const Track& t)
 }
 
 // ── 视频源(providers)接线 ──
+/* 站点主页(侧栏站点名按钮的 tooltip/点击目标); 聚合源无单一主页返回空. */
+static QString siteHomeUrl(const QString& provider)
+{
+    if (provider == qFromUtf8("bilibili"))       return qFromUtf8("https://www.bilibili.com/");
+    if (provider == qFromUtf8("youtube"))        return qFromUtf8("https://www.youtube.com/");
+    if (provider == qFromUtf8("hongguo"))        return qFromUtf8("https://hongguoduanju.com/");
+    if (provider == qFromUtf8("douyin"))         return qFromUtf8("https://www.douyin.com/");
+    if (provider == qFromUtf8("xiaohongshu"))    return qFromUtf8("https://www.xiaohongshu.com/");
+    if (provider == qFromUtf8("netflix"))        return qFromUtf8("https://www.netflix.com/");
+    if (provider == qFromUtf8("imdb"))           return qFromUtf8("https://www.imdb.com/");
+    if (provider == qFromUtf8("rottentomatoes")) return qFromUtf8("https://www.rottentomatoes.com/");
+    if (provider == qFromUtf8("douban"))         return qFromUtf8("https://movie.douban.com/");
+    return QString();
+}
+
 void MainWindow::setupVideoProviders()
 {
     dbg::loadFromEnv();   /* QXVOTUBE_DEBUG="模块:级别" 生效 */
@@ -1634,9 +1649,11 @@ void MainWindow::setupVideoProviders()
     m_proxyCfg = pc;   /* 供网络电视频道 mustProxy 解析(env > 设置页,同 provider) */
     QStringList ids;
     QStringList siteTips;
+    QStringList siteHomes;
     for (int i = 0; i < m_providers.size(); ++i) {
         m_providers[i]->setProxy(pc);
         ids.append(m_providers[i]->id());
+        siteHomes.append(siteHomeUrl(m_providers[i]->id()));
         QString tip = m_providers[i]->supportsSeparateAv()
                           ? qFromUtf8("音频视频分开下载：是")
                           : qFromUtf8("音频视频分开下载：否");
@@ -1659,7 +1676,7 @@ void MainWindow::setupVideoProviders()
         qDebug("providers: %d sources (%s)", int(m_providers.size()),
                qToUtf8(ids.join(qFromUtf8(","))).data());
 #endif
-    sideNav->setVideoSites(ids, siteTips);   /* 触发一次 siteChanged(第一个源) */
+    sideNav->setVideoSites(ids, siteTips, siteHomes);   /* 触发一次 siteChanged(第一个源) */
 }
 
 void MainWindow::applyBilibiliCredentials(const QString& cookie)

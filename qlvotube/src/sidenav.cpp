@@ -20,6 +20,7 @@
 #endif
 #include <qcombobox.h>
 #include <qlabel.h>
+#include <qpushbutton.h>
 #include <qfileinfo.h>
 #include <qdir.h>
 #include <qtooltip.h>
@@ -175,7 +176,9 @@ SideNav::SideNav(QWidget* parent)
     /* 视频站点 combo（参考 qxmusic/qlmusic/src/sidenav.cpp）：
      * 只连 activated(int)（Qt3/Qt4+ 都有，程序填充不触发），
      * 索引 → provider id 映射，不做显示文本匹配 */
-    m_siteLabel = new QLabel(siteText("nav.site", "视频站点"), this);
+    m_siteLabel = new QPushButton(siteText("nav.site", "视频站点"), this);
+    m_siteLabel->setFlat(true);   /* 平按钮: 外观同文字链接, 点击开站点主页 */
+    connect(m_siteLabel, SIGNAL(clicked()), this, SLOT(onSiteHomeClicked()));
     m_site = new QComboBox(this);
     m_siteLabel->hide();
     m_site->hide();
@@ -254,10 +257,12 @@ void SideNav::onSearchHistoryCleared()
     Config::setValue(qFromUtf8("search.history"), QString());
 }
 
-void SideNav::setVideoSites(const QStringList& ids, const QStringList& tips)
+void SideNav::setVideoSites(const QStringList& ids, const QStringList& tips,
+                           const QStringList& homes)
 {
     m_siteIds = ids;
     m_siteTips = tips;
+    m_siteHomeUrls = homes;
     if (!m_site || !m_siteLabel) return;
     const bool show = !ids.isEmpty();
     if (show) m_site->clear();
@@ -273,7 +278,7 @@ void SideNav::setVideoSites(const QStringList& ids, const QStringList& tips)
     m_hasSite = show;
     if (show) { m_siteLabel->show(); m_site->show(); }
     else { m_siteLabel->hide(); m_site->hide(); }
-    if (show) updateSiteToolTip();
+    if (show) { updateSiteToolTip(); updateSiteHomeTip(); }
     resizeEvent(0);
     update();
     if (show) emit siteChanged(ids[0]);
@@ -292,6 +297,7 @@ void SideNav::onSiteChanged(int index)
     m_siteComboActivated = true;
     m_lastSiteIndex = index;
     updateSiteToolTip();
+    updateSiteHomeTip();
     const QString id = m_siteIds[index];
     if (getenv("QLVOTUBE_DEBUG") != 0)
 #if QT_VERSION >= 0x060000
@@ -314,6 +320,31 @@ void SideNav::updateSiteToolTip()
 #else
     qSetToolTip(m_site, tip);
 #endif
+}
+
+/* 站点名按钮的 tip = 当前站点主页; 聚合源无主页时退回能力提示。 */
+void SideNav::updateSiteHomeTip()
+{
+    if (!m_site || !m_siteLabel) return;
+    const int i = comboIndex(m_site);
+    QString tip = (i >= 0 && i < m_siteHomeUrls.size())
+                      ? m_siteHomeUrls[i] : QString();
+    if (tip.isEmpty() && i >= 0 && i < m_siteTips.size())
+        tip = m_siteTips[i];
+#ifdef QT3_BUILD
+    if (tip.isEmpty()) QToolTip::remove(m_siteLabel);
+    else qSetToolTip(m_siteLabel, tip);
+#else
+    qSetToolTip(m_siteLabel, tip);
+#endif
+}
+
+void SideNav::onSiteHomeClicked()
+{
+    const int i = m_site ? comboIndex(m_site) : -1;
+    if (i < 0 || i >= m_siteHomeUrls.size()) return;
+    const QString url = m_siteHomeUrls[i];
+    if (!url.isEmpty()) qOpenUrl(url);
 }
 
 bool SideNav::eventFilter(QObject* o, QEvent* e)
@@ -394,6 +425,7 @@ void SideNav::retranslateUi()
         comboSetIndex(m_site, ni);
         m_lastSiteIndex = ni; /* 重建显示名不触发切换 */
         updateSiteToolTip();
+        updateSiteHomeTip();
     }
     relayout();
     update();
@@ -702,8 +734,8 @@ void SideNav::resizeEvent(QResizeEvent* e)
         m_user->setGeometry(10, kTop, width() - 20, kUserH);
     const bool hasSite = m_hasSite;
     if (m_siteLabel && hasSite) {
-        m_siteLabel->setGeometry(10, kTop + kUserH + 6, 56, kSiteH);
-        m_site->setGeometry(68, kTop + kUserH + 4, width() - 78, kSiteH);
+        m_siteLabel->setGeometry(10, kTop + kUserH + 6, 64, kSiteH);
+        m_site->setGeometry(76, kTop + kUserH + 4, width() - 86, kSiteH);
     }
     if (m_search)
         m_search->setGeometry(10,

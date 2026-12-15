@@ -12,6 +12,7 @@ class SearchLineEdit;
 class UserInfoPanel;
 class QComboBox;
 class QLabel;
+class QPushButton;
 
 struct LocalVideoDir {
     QString path;
@@ -56,7 +57,8 @@ public:
     /* 视频站点（用户区下、搜索框上）。ids 为空 → 整行隐藏（Qt3/Qt4 stub）。
      * 显示名走 i18n "site.<id>"；缺译回退 id 原文。 */
     void setVideoSites(const QStringList& ids,
-                       const QStringList& tips = QStringList());
+                       const QStringList& tips = QStringList(),
+                       const QStringList& homes = QStringList());
     QString currentSiteId() const;
 
     /* 视频源动态分类(左侧栏;首个「推荐」= 空 key) */
@@ -84,6 +86,7 @@ public:
 public slots:
     void onNavScroll(int v);
     void onSiteChanged(int index);
+    void onSiteHomeClicked();
     void onSearchSubmitted(const QString& text);
     void onSiteMaybeReselect();
     void onSearchHistoryCleared();
@@ -140,6 +143,7 @@ private:
     bool isSelected(const NavItem& it) const;
     void relayout();
     void updateSiteToolTip();
+    void updateSiteHomeTip();
     void applyScrollBar();
     int itemAt(const QPoint& p) const;
     bool canScroll() const { return m_contentH > height() - 4; }
@@ -147,10 +151,11 @@ private:
 
     SearchLineEdit* m_search;
     UserInfoPanel* m_user;
-    QLabel* m_siteLabel;      /* "视频站点" */
+    QPushButton* m_siteLabel; /* "视频站点": 平按钮, 点击打开当前站点主页 */
     QComboBox* m_site;
     QStringList m_siteIds;    /* 索引 → provider id（不按文本匹配） */
     QStringList m_siteTips;   /* 索引 → 站点能力 tooltip */
+    QStringList m_siteHomeUrls; /* 索引 → 站点主页(空=聚合源无单一主页) */
     bool m_hasSite;           /* 显式标志:构造期 isVisible() 还不可靠 */
     bool m_siteComboActivated; /* activated 刚触发的去重标志 */
     int m_lastSiteIndex;      /* 最近一次发出的站点索引 */
