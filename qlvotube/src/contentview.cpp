@@ -269,6 +269,19 @@ void ContentView::appendVideoCards(const std::vector<VideoCard>& cards, bool has
     update();
 }
 
+/* 列表懒补评论数: 按 id 更新(找不到即忽略, 站点切换后旧结果自然丢弃)。 */
+void ContentView::setVideoCardReplyCount(const QString& id, qint64 n)
+{
+    if (n <= 0) return;
+    for (size_t i = 0; i < m_videos.size(); ++i) {
+        if (m_videos[i].id != id) continue;
+        if (m_videos[i].replyCount == n) return;
+        m_videos[i].replyCount = n;
+        update();
+        return;
+    }
+}
+
 void ContentView::setVideoGridLoading(bool loading)
 {
     if (m_mode != VideoGridMode) return;

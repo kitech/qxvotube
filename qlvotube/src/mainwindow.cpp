@@ -31,6 +31,7 @@
 #include "LimeLoadingManager.h"
 #include "providers/common/provider.h"
 #include "providers/common/errortext.h"
+#include "providers/hongguo/hongguoprovider.h"   /* 评论数懒加载(仅该站点) */
 #include "downloader.h"
 #include <qdir.h>
 #include <qfileinfo.h>
@@ -1788,6 +1789,7 @@ void MainWindow::onSiteChanged(const QString& providerId)
     }
 
     if (m_curProv) m_curProv->cancel();
+    m_hgCountQueue.clear();   /* 红果评论数补数作废 */
     m_curProv = nextProv;
     setViewMode(ModeSite);
     m_netTvRegion = QString();          /* 离开网络电视,回到站点浏览 */
@@ -2028,6 +2030,7 @@ void MainWindow::onSearchSubmitted(const QString& kw)
     }
     /* 搜索也是站点浏览视图的一种:不换站点/不清分类缓存,但要切回 Site 模式 */
     cancelSiteFeedRequests();
+    m_hgCountQueue.clear();   /* 红果评论数补数作废 */
     setViewMode(ModeSite);
     m_netTvRegion = QString();
     m_curLocalDir = QString();
@@ -3553,6 +3556,26 @@ void MainWindow::showMediaDetail(const QString& id)
         Q_UNUSED(eps);
         QApplication::postEvent(this, new MediaDetailEvent(r, item, id, site));
     });
+}
+
+/* 红果评论数懒加载: 并发 3; 切站点/搜索时清空队列, 结果按 id 回填(找不到即丢弃). */
+void MainWindow::pumpHgCommentCounts()
+{
+    if (qenv("QXVOTUBE_HG_COMMENT_COUNTS") == qFromUtf8("0")) return;
+    qxv::HongguoProvider* hp =
+        dynamic_cast<qxv::HongguoProvider*>(providerById(qFromUtf8("hongguo")));
+    if (hp == 0) return;
+    while (m_hgCountInFlight < 3 && !m_hgCountQueue.empty()) {
+        const QString cid = m_hgCountQueue.front();
+        m_hgCountQueue.pop_front();
+        ++m_hgCountInFlight;
+        hp->commentCount(cid, [this, cid](qint64 n) {
+            --m_hgCountInFlight;
+            if (n > 0 && contentView)
+                contentView->setVideoCardReplyCount(cid, n);
+            pumpHgCommentCounts();
+        });
+    }
 }
 
 /* 打开评论窗口:所有 provider 都可尝试, 不支持的由 comments() 返回 Unsupported
@@ -5315,6 +5338,19 @@ void MainWindow::customEvent(CustomEventBase* event)
             m_gridHasMore = e->hasMore;
             m_gridPage = e->page + 1;
             if (contentView && e->page > 0) contentView->setVideoGridPage(e->page);
+            /* 红果: 列表不带评论数, 本页卡片后台懒补(可关). */
+            if (m_curProv != 0 && m_curProv->id() == qFromUtf8("hongguo")
+                && qenv("QXVOTUBE_HG_COMMENT_COUNTS") != qFromUtf8("0")) {
+                for (int i = 0; i < (int)e->cards.size(); ++i) {
+                    const QString cid = e->cards[i].id;
+                    if (cid.isEmpty() || e->cards[i].replyCount > 0) continue;
+                    bool dup = false;
+                    for (size_t k = 0; k < m_hgCountQueue.size(); ++k)
+                        if (m_hgCountQueue[k] == cid) { dup = true; break; }
+                    if (!dup) m_hgCountQueue.push_back(cid);
+                }
+                pumpHgCommentCounts();
+            }
             setGridLoading(false);
             return;
         }

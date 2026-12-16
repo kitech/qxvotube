@@ -61,6 +61,7 @@ public:
      * (分类选择在 SideNav 左侧栏,本视图不再画 chips 行) */
     void showVideoGrid(const QString& title);
     void appendVideoCards(const std::vector<VideoCard>& cards, bool hasMore);
+    void setVideoCardReplyCount(const QString& id, qint64 n);   /* 懒补评论数 */
     void replaceVideoCards(const std::vector<VideoCard>& cards, bool hasMore);
     void clearVideoCards();
     void setVideoGridLoading(bool loading);

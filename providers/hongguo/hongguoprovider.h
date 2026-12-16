@@ -3,6 +3,7 @@
 #include "common/netclient.h"
 #include "common/cookiejar.h"
 #include "common/streamcache.h"
+#include <map>
 
 namespace qxv {
 
@@ -36,6 +37,11 @@ public:
     void resolve(const QString& id, ResolveCb cb) override;
     void resolveQuality(const QString& id, const QString& quality,
                         ResolveCb cb) override;
+    // 卡片评论数(详情页 total_count; 10 分钟缓存, 供列表懒加载)
+    void commentCount(const QString& seriesId, std::function<void(qint64)> cb);
+    // 评论: 详情页首屏(SSR 无翻页游标)
+    void comments(const QString& id, const QString& cursor,
+                  CommentsCb cb) override;
     // 字幕空壳:红果无公开字幕接口(硬字幕烧录在画面,需 ASR/OCR) → 显式不支持
     void subtitles(const QString& id, SubtitlesCb cb) override {
         Q_UNUSED(id);
@@ -50,6 +56,9 @@ public:
 private:
     void webGet(const QString& path, const QString& query,
                 std::function<void(const NetResponse&)> cb);
+    void fetchSocial(const QString& seriesId,
+        std::function<void(const Result&, const VideoItem&,
+                           const QList36<CommentItem>&)> cb);
     void webPostJson(const QString& path, const QByteArray& body,
                      const QString& referer,
                      std::function<void(const NetResponse&)> cb);
@@ -59,6 +68,8 @@ private:
     CookieJar m_jar;
     bool m_jarInit = false;
     streamcache::Cache m_cache;
+    std::map<QString, qint64> m_countCache;   /* series_id → 评论总数 */
+    std::map<QString, qint64> m_countAt;      /* series_id → 缓存时间(Unix 秒) */
     // 当前本地代理会话(切集/析构时 release,避免会话泄漏)
     QString m_streamVid;
     QString m_streamQuality;

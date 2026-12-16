@@ -57,6 +57,7 @@ struct CommentItem {
     QString id, author, text;
     qint64 time = 0;        /* 发布时间(Unix 秒) */
     qint64 replyCount = 0;  /* 该条评论的回复数(B站 rcount,API 直接给出,不递归计算) */
+    qint64 likeCount = 0;   /* 点赞数(B站 like,红果 digg_count;0=该源未提供) */
 };
 
 // 字幕:逐句时间轴(YouTube via yt-dlp;毫秒)。0 条=该视频无字幕,UI 不显示。

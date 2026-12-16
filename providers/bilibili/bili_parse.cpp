@@ -328,6 +328,7 @@ QList36<CommentItem> parseComments(cJSON* root) {
         ci.time   = jint(r, "ctime");
         ci.replyCount = jint(r, "rcount");   /* API 直接给出的该条回复数,不递归 */
         if (ci.replyCount <= 0) ci.replyCount = jint(r, "count");  /* 老字段兜底,仍非递归 */
+        ci.likeCount = jint(r, "like");      /* 点赞数 */
         if (!ci.id.isEmpty() || !ci.text.isEmpty()) out.append(ci);
     }
     return out;

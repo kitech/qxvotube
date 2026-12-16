@@ -9,6 +9,7 @@
 #include "common/autherror.h"
 #include "common/hgapp/hgapp.h"
 #include "common/hgstream/hgstream.h"
+#include <ctime>
 
 #include <functional>
 
@@ -251,6 +252,61 @@ void HongguoProvider::detail(const QString& id, DetailCb cb) {
         }
         cb(dres, vi, parts);
 
+    });
+}
+
+/* 详情页(SSR)取社交数据: 评论数与评论列表共用。 */
+void HongguoProvider::fetchSocial(const QString& seriesId,
+    std::function<void(const Result&, const VideoItem&,
+                       const QList36<CommentItem>&)> cb) {
+    QUrlQuery q;
+    q.addQueryItem("series_id", seriesId);
+    webGet("/detail", q.toString(), [cb](const NetResponse& r) {
+        if (!r.ok()) {
+            cb(Result::fail(Err::Network, r.error), VideoItem(),
+               QList36<CommentItem>());
+            return;
+        }
+        JRoot root;
+        if (!hongguo::parse::extractRouterData(r.body, root)) {
+            cb(Result::fail(Err::Parse,
+               qFromUtf8("hongguo: no _ROUTER_DATA in html")), VideoItem(),
+               QList36<CommentItem>());
+            return;
+        }
+        VideoItem vi;
+        QList36<CommentItem> cmts;
+        const Result res = hongguo::parse::socialInfo(root.p, &vi, &cmts);
+        cb(res, vi, cmts);
+    });
+}
+
+void HongguoProvider::comments(const QString& id, const QString& cursor,
+                               CommentsCb cb) {
+    Q_UNUSED(cursor);   /* SSR 只给首屏, 无翻页游标 */
+    QString seriesId = id;
+    const int at = qIndexOf(seriesId, qFromUtf8("@"));
+    if (at > 0) seriesId = seriesId.left(at);
+    fetchSocial(seriesId, [cb](const Result& r, const VideoItem&,
+                               const QList36<CommentItem>& cmts) {
+        cb(r, cmts, QString());
+    });
+}
+
+void HongguoProvider::commentCount(const QString& seriesId,
+                                   std::function<void(qint64)> cb) {
+    const qint64 now = (qint64)::time(NULL);
+    std::map<QString, qint64>::const_iterator it = m_countCache.find(seriesId);
+    if (it != m_countCache.end() && now - m_countAt[seriesId] < 600) {
+        cb(it->second);
+        return;
+    }
+    fetchSocial(seriesId, [this, seriesId, cb](const Result& r, const VideoItem& vi,
+                                               const QList36<CommentItem>&) {
+        if (r.code != Err::Ok) { cb(0); return; }
+        m_countCache[seriesId] = vi.stats.replyCount;
+        m_countAt[seriesId] = (qint64)::time(NULL);
+        cb(vi.stats.replyCount);
     });
 }
 

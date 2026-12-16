@@ -31,6 +31,48 @@ static void fillCelebs(const cJSON* vd, VideoItem* vi) {
     vi->author = authors;
 }
 
+/* 红果数值字段多为字符串("2413"), 统一按 number|string 读取. */
+static qint64 jnum64(const cJSON* o, const char* key) {
+    const cJSON* it = o ? cJSON_GetObjectItemCaseSensitive(o, key) : nullptr;
+    if (!it) return 0;
+    if (cJSON_IsNumber(it)) return (qint64)it->valuedouble;
+    if (cJSON_IsString(it) && it->valuestring)
+        return QString::fromUtf8(it->valuestring).toLongLong();
+    return 0;
+}
+
+/* 社交数据: 评分/点赞/收藏/评论总数 + 首屏评论(SSR, 无翻页). */
+Result socialInfo(cJSON* root, VideoItem* viOut, QList36<CommentItem>* cmtsOut) {
+    const cJSON* sd = jobj(jobj(root, "loaderData"), "detail_page");
+    const cJSON* si = jobj(sd, "seriesSocialInfo");
+    if (!si) return Result::fail(Err::Parse, qFromUtf8("hongguo: no seriesSocialInfo"));
+    VideoItem vi;
+    const cJSON* rating = cJSON_GetObjectItemCaseSensitive(
+        const_cast<cJSON*>(si), "rating");
+    if (rating && cJSON_IsNumber(rating))
+        vi.extra.insert(qFromUtf8("rating"),
+                        QVariant(QString::number(rating->valuedouble, 'f', 1)));
+    vi.stats.likeCount = jnum64(si, "series_like_count");
+    vi.stats.favoriteCount = jnum64(si, "series_favorite_count");
+    const cJSON* rev = jobj(si, "reviews");
+    vi.stats.replyCount = jnum64(rev, "total_count");
+    QList36<CommentItem> cmts;
+    cJSON* arr = jarr(rev, "reviews");
+    for (int i = 0; i < jsize(arr); ++i) {
+        const cJSON* it = jat(arr, i);
+        CommentItem ci;
+        ci.author = jstr(it, "user_name");
+        ci.text = jstr(it, "content");
+        ci.time = jnum64(it, "create_time");
+        ci.likeCount = jnum64(it, "digg_count");
+        if (ci.text.isEmpty()) continue;
+        cmts.append(ci);
+    }
+    if (viOut) *viOut = vi;
+    if (cmtsOut) *cmtsOut = cmts;
+    return Result::ok();
+}
+
 QList36<VideoItem> searchList(cJSON* root, int page, bool* hasMore) {
     cJSON* list = jarr(root, "searchList");
     QList36<VideoItem> items;
@@ -47,7 +89,7 @@ QList36<VideoItem> searchList(cJSON* root, int page, bool* hasMore) {
         if (vi.title.isEmpty()) vi.title = jstr(it, "name");
         vi.cover = jstr(vd, "series_cover");
         fillCelebs(vd, &vi);
-        vi.publishMs = jint(vd, "create_time") * 1000;
+        vi.publishMs = jnum64(vd, "create_time") * 1000;
         QStringList cats;
         cJSON* cls = jarr(vd, "category_list");
         for (int k = 0; k < jsize(cls) && k < 3; ++k)
@@ -81,7 +123,7 @@ static void sectionItems(const cJSON* sec, QList36<VideoItem>* out) {
             vi.webUrl = qFromUtf8("https://hongguoduanju.com/detail?series_id=")
                         + vi.id;
         fillCelebs(it, &vi);
-        vi.publishMs = jint(it, "create_time") * 1000;
+        vi.publishMs = jnum64(it, "create_time") * 1000;
         vi.extra.insert(qFromUtf8("intro"), jstr(it, "series_intro"));
         vi.extra.insert(qFromUtf8("episodeCnt"),
                         (long long)jint(it, "episode_cnt"));
@@ -165,7 +207,7 @@ QList36<VideoItem> rankList(cJSON* root, int page, bool* hasMore) {
                     qFromUtf8("https://hongguoduanju.com/detail?series_id=") + vi.id;
             }
         }
-        vi.publishMs = jint(it, "create_time") * 1000;   /* 无该字段则保持 0 */
+        vi.publishMs = jnum64(it, "create_time") * 1000;   /* 无该字段则保持 0 */
         vi.extra.insert(qFromUtf8("rank"), (long long)jint(it, "rank"));
         vi.extra.insert(qFromUtf8("heatText"), jstr(it, "heatText"));
         vi.extra.insert(qFromUtf8("scoreText"), jstr(it, "scoreText"));
@@ -198,6 +240,17 @@ Result seriesDetail(cJSON* root, VideoItem* viOut, QList36<VideoItem>* partsOut)
     vi.extra.insert(qFromUtf8("tags"), tags.join(qFromUtf8(",")));
     vi.extra.insert(qFromUtf8("accessibleEpisodeCnt"), accessible);
     vi.extra.insert(qFromUtf8("payType"), (long long)jint(sd, "pay_type"));
+    /* 社交统计: 评论总数/点赞/收藏(详情页同源; 评论窗与卡片计数共用) */
+    {
+        VideoItem social;
+        QList36<CommentItem> socialCmts;
+        if (socialInfo(root, &social, &socialCmts).code == Err::Ok) {
+            vi.stats = social.stats;
+            const QString srt = qMapValue(social.extra, qFromUtf8("rating"),
+                                         QVariant()).toString();
+            if (!srt.isEmpty()) vi.extra.insert(qFromUtf8("rating"), QVariant(srt));
+        }
+    }
     if (!vi.id.isEmpty())
         vi.webUrl = qFromUtf8("https://hongguoduanju.com/detail?series_id=") + vi.id;
 

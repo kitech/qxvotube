@@ -32,6 +32,9 @@ QList36<VideoItem> rankList(cJSON* root, int page, bool* hasMore);
 // /detail SSR loaderData.detail_page.seriesDetail
 Result seriesDetail(cJSON* root, VideoItem* vi, QList36<VideoItem>* parts);
 
+// /detail SSR seriesSocialInfo(评分/点赞/收藏/评论总数 + 首屏评论)
+Result socialInfo(cJSON* root, VideoItem* vi, QList36<CommentItem>* cmts);
+
 } // namespace parse
 } // namespace hongguo
 } // namespace qxv

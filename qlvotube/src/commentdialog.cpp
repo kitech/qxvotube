@@ -68,13 +68,15 @@ void CommentDialog::appendComments(const QList36<qxv::CommentItem>& items,
                                    bool hasMore) {
     for (int i = 0; i < items.size(); ++i) {
         const qxv::CommentItem& c = items[i];
-        /* 抬头:谁发的 + 时间 + 回复数(该条 rcount,不递归) */
+        /* 抬头:谁发的 + 时间 + 回复/点赞数(该条数据,有才显示) */
         QString head = c.author.isEmpty() ? qFromUtf8("匿名")
                                           : cmtEscape(c.author);
         const QString ts = cmtTime(c.time);
         if (!ts.isEmpty()) head += qFromUtf8("  ") + ts;
         if (c.replyCount > 0)
             head += qFromUtf8("  回复 ") + QString::number(c.replyCount);
+        if (c.likeCount > 0)
+            head += qFromUtf8("  赞 ") + QString::number(c.likeCount);
         m_list->append(head);
         if (!c.text.isEmpty())
             m_list->append(qFromUtf8("  ") + cmtEscape(c.text));  /* 正文缩进 */

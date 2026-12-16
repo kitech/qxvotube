@@ -15,6 +15,7 @@
 #include <qlabel.h>
 #include <qpushbutton.h>
 #include <vector>
+#include <deque>
 #include <qmap.h>
 #include <qlist.h>
 
@@ -116,6 +117,7 @@ private slots:
     void onCommentLoadMore();
     /* 只读元数据站点(无播放实现):点卡片看详情, 不播放 */
     void showMediaDetail(const QString& id);
+    void pumpHgCommentCounts();      /* 红果评论数懒加载(并发 3) */
     /* 字幕(YouTube via yt-dlp;播放时自动拉,底部一行 + 点击打开列表) */
     void requestSubtitles(const QString& id);
     void openSubtitleList();
@@ -241,6 +243,8 @@ private:
     QString m_lastActivatedId;       /* 最近一次卡片点击 id(防双击重播) */
     long long m_lastActivatedMs = 0;
     BufferWaitState m_bufWait;       /* 网络 VOD 缓冲门控 */
+    std::deque<QString> m_hgCountQueue;  /* 红果评论数待补队列 */
+    int m_hgCountInFlight = 0;           /* 在途评论数请求(并发上限 3) */
     QString m_cacheRefreshKey;       /* 源失效重解析所属视频 id */
     int m_cacheRefreshTries = 0;     /* 已重解析次数 */
     /* 当前播放来源:决定 advanceNext 走哪条队列(修复 argv 被恢复队列抢占) */
