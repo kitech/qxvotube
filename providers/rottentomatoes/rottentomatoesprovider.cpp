@@ -102,6 +102,19 @@ static qint64 parseRtDate(const QString& s)
 #endif
 }
 
+/* "Streaming Nov 24, 2026" / "In Theaters Dec 12, 2026" → Unix 秒(0=无日期)。
+ * 取月份起点的 "MMM D, YYYY" 交给 parseRtDate。 */
+static qint64 parseRtRelease(const QString& s)
+{
+    static const char* mon[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    for (int i = 0; i < 12; ++i) {
+        const int p = qIndexOf(s, qFromUtf8(mon[i]));
+        if (p >= 0) return parseRtDate(s.mid(p));
+    }
+    return 0;
+}
+
 /* 评论正文: <span slot="review">…</span> 或 drawer-more 内的
  * <span slot="content">…</span>(取最近的闭合标签)。 */
 static QString reviewText(const QString& block)
@@ -207,6 +220,8 @@ static bool parseBrowseJson(const QString& body, QList36<VideoItem>& out,
         vi.title = jstr(it, "title");
         if (vi.title.isEmpty()) vi.title = vi.id;
         vi.cover = jstr(it, "posterUri");
+        const qint64 rel = parseRtRelease(jstr(it, "releaseDateText"));
+        if (rel > 0) vi.publishMs = rel * 1000;
         const QString cs = jstr(jobj(it, "criticsScore"), "scorePercent");
         if (!cs.isEmpty()) vi.extra.insert(qFromUtf8("rating"), QVariant(cs));
         const QString as = jstr(jobj(it, "audienceScore"), "scorePercent");

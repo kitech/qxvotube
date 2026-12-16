@@ -422,12 +422,13 @@ const EventType34 MediaDetailEventType = toEventType34(QEvent::User + 141);
 class MediaDetailEvent : public CustomEventBase {
 public:
     MediaDetailEvent(const qxv::Result& r, const qxv::VideoItem& it,
-                     const QString& i, const QString& s)
-        : CustomEventBase(MediaDetailEventType), result(r), item(it), id(i), site(s) {}
+                     const QString& i, const QString& s, int tok)
+        : CustomEventBase(MediaDetailEventType), result(r), item(it), id(i), site(s), token(tok) {}
     qxv::Result result;
     qxv::VideoItem item;
     QString id;
     QString site;
+    int token;
 };
 
 // sticonShowStatusMessage 使用的托盘实例（MainWindow 创建/销毁时维护，不导出）
@@ -1936,6 +1937,8 @@ void MainWindow::loadVideoPage(int page)
                     .toLongLong();
             if (d.playCount <= 0) d.playCount = items[i].stats.viewCount;
             d.replyCount = items[i].stats.replyCount;
+            d.dateText = qMapValue(items[i].extra, qFromUtf8("year"),
+                                   QVariant()).toString();
             ev->cards.push_back(d);
         }
         if (getenv("QLVOTUBE_DEBUG") != 0) {
@@ -1994,6 +1997,8 @@ void MainWindow::loadUserPage(int page)
             d.webUrl = items[i].webUrl;
             d.playCount = items[i].stats.viewCount;
             d.replyCount = items[i].stats.replyCount;
+            d.dateText = qMapValue(items[i].extra, qFromUtf8("year"),
+                                   QVariant()).toString();
             ev->cards.push_back(d);
         }
         QApplication::postEvent(this, ev);
@@ -3550,12 +3555,15 @@ void MainWindow::showMediaDetail(const QString& id)
     qxv::VideoProvider* p = m_curProv;
     const QString site = p->id();
     SharedStatusBar::instance()->showMessage(qFromUtf8("加载详情…"), 2000);
-    p->detail(id, [this, id, site](const qxv::Result& r,
+    /* 详情请求同样挂全局顶条: 回调线程只投递事件, token 在主线程成对结束. */
+    const int token = beginBusy(qFromUtf8("加载详情…"));
+    p->detail(id, [this, id, site, token](const qxv::Result& r,
                                   const qxv::VideoItem& item,
                                   const QList36<qxv::VideoItem>& eps) {
         Q_UNUSED(eps);
-        QApplication::postEvent(this, new MediaDetailEvent(r, item, id, site));
+        QApplication::postEvent(this, new MediaDetailEvent(r, item, id, site, token));
     });
+    LimeLoadingManager::instance()->setItemUrl(token, p->lastRequestUrl());
 }
 
 /* 红果评论数懒加载: 并发 3; 切站点/搜索时清空队列, 结果按 id 回填(找不到即丢弃). */
@@ -5096,6 +5104,7 @@ void MainWindow::customEvent(CustomEventBase* event)
     }
     if (event->type() == MediaDetailEventType) {
         MediaDetailEvent* e = static_cast<MediaDetailEvent*>(event);
+        endBusy(e->token);
         /* 等详情期间切了站点: 旧结果丢弃. */
         if (m_curProv == 0 || m_curProv->id() != e->site) return;
         if (e->result.code != qxv::Err::Ok) {
@@ -5321,6 +5330,7 @@ void MainWindow::customEvent(CustomEventBase* event)
                 c.playCount = e->cards[i].playCount;
                 c.replyCount = e->cards[i].replyCount;
                 c.publishMs = e->cards[i].publishMs;   /* M7 */
+                c.dateText = e->cards[i].dateText;
                 c.webUrl = e->cards[i].webUrl;         /* M7 */
                 cards.push_back(c);
                 if (!c.id.isEmpty())

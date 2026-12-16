@@ -877,9 +877,9 @@ void ContentView::paintEvent(QPaintEvent*)
             p.setFont(small);
             p.setPen(pal.textMuted);
             QString sub = c.author;
-            /* M7:发布日期(0=未知,不显示,避免假数据) */
+            /* 日期:精确时间优先;只有年份时显示 dateText(不伪造月日) */
+            QString dateStr;
             if (c.publishMs > 0) {
-                if (!sub.isEmpty()) sub += QString::fromUtf8(" · ");
 #ifdef QT3_BUILD
                 QDateTime dt;
                 dt.setTime_t((uint)(c.publishMs / 1000));
@@ -888,7 +888,13 @@ void ContentView::paintEvent(QPaintEvent*)
 #else
                 QDateTime dt = QDateTime::fromSecsSinceEpoch(c.publishMs / 1000);
 #endif
-                sub += dt.toString(QString::fromLatin1("yyyy-MM-dd"));
+                dateStr = dt.toString(QString::fromLatin1("yyyy-MM-dd"));
+            } else if (!c.dateText.isEmpty()) {
+                dateStr = c.dateText;
+            }
+            if (!dateStr.isEmpty()) {
+                if (!sub.isEmpty()) sub += QString::fromUtf8(" · ");
+                sub += dateStr;
             }
             if (!sub.isEmpty())
                 p.drawText(QRect(cr.x(), cr.y() + coverH + 24,

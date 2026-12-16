@@ -19,6 +19,7 @@ struct VideoCardData {
     qint64 playCount;
     qint64 replyCount;     /* 评论数(0=未知/该源未提供) */
     qint64 publishMs;      /* M7:发布时间(0=未知) */
+    QString dateText;      /* 只有年份/文本时的日期显示(优先于 publishMs) */
     QString webUrl;        /* M7:网页地址(空=该源未提供) */
     VideoCardData() : durationMs(0), playCount(0), replyCount(0), publishMs(0) {}
 };

@@ -172,6 +172,8 @@ void DoubanProvider::search(const QString& kw, int page, SearchCb cb)
             vi.cover = jstr(t, "cover_url");
             const QString sub = jstr(t, "card_subtitle");
             if (!sub.isEmpty()) vi.extra.insert(qFromUtf8("subtitle"), QVariant(sub));
+            const QString yr = jstr(t, "year");
+            if (!yr.isEmpty()) vi.extra.insert(qFromUtf8("year"), QVariant(yr));
             const QString rt = jnumStr(jobj(t, "rating"), "value");
             if (!rt.isEmpty()) vi.extra.insert(qFromUtf8("rating"), QVariant(rt));
             out.append(vi);
